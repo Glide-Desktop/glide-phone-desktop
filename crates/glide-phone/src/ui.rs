@@ -50,15 +50,17 @@ pub struct PhoneCardData {
     #[serde(default)]
     pub peer_fingerprint: Option<String>,
     #[serde(default)]
+    pub verification_code: Option<String>,
+    #[serde(default)]
+    pub confirmation_sent: Option<bool>,
+    #[serde(default)]
+    pub update_required: bool,
+    #[serde(default)]
     pub connected: bool,
     #[serde(default)]
     pub signals: Vec<crate::plugins::connectivity::Signal>,
     #[serde(default)]
     pub keyboard_off: bool,
-}
-
-fn short_verification_code(fp: &str) -> String {
-    fp.chars().filter(char::is_ascii_hexdigit).take(8).collect::<String>().to_uppercase()
 }
 
 pub struct PhoneApp {
@@ -267,10 +269,13 @@ impl PhoneApp {
         let paint = shell.paint();
         let (status_text, status_sev) = match dev.pair_state {
             PairState::Paired if dev.connected => (shell.t("Підключено", "Connected"), Severity::Ok),
-            PairState::Paired => (shell.t("Офлайн", "Offline"), Severity::Neutral),
             PairState::RequestedByPeer => (shell.t("Запит на з'єднання", "Pairing requested"), Severity::Warn),
             PairState::RequestedByLocal => (shell.t("Очікування…", "Waiting…"), Severity::Accent),
-            PairState::Unpaired => (shell.t("Доступний", "Available"), Severity::Neutral),
+            PairState::Unpaired if dev.update_required => {
+                (shell.t("Потрібне оновлення", "Update required"), Severity::Warn)
+            }
+            PairState::Unpaired if dev.connected => (shell.t("Доступний", "Available"), Severity::Neutral),
+            PairState::Paired | PairState::Unpaired => (shell.t("Офлайн", "Offline"), Severity::Neutral),
         };
         widget::status_badge(paint, status_text, status_sev)
     }
@@ -286,12 +291,10 @@ impl PhoneApp {
         };
 
         if matches!(dev.pair_state, PairState::RequestedByPeer | PairState::RequestedByLocal)
-            && let Some(fp) = &dev.peer_fingerprint
+            && let Some(code) = &dev.verification_code
+            && !code.is_empty()
         {
-            let code = short_verification_code(fp);
-            if !code.is_empty() {
-                return format!("{kind_label} · {}: {code}", shell.t("Код перевірки", "Verification key"));
-            }
+            return format!("{kind_label} · {}: {code}", shell.t("Код перевірки", "Verification key"));
         }
 
         let network: String = dev
@@ -300,7 +303,9 @@ impl PhoneApp {
             .map(|s| format!(" · {}", crate::plugins::connectivity::label(s)))
             .collect::<Vec<_>>()
             .concat();
-        if let Some(b) = &dev.battery {
+        if let Some(b) = &dev.battery
+            && dev.connected
+        {
             let state = if b.is_charging {
                 shell.t("заряджається", "charging")
             } else if b.is_low || b.charge <= 15 {
@@ -488,7 +493,7 @@ impl PhoneApp {
                     paint,
                     shell.t("Прийняти", "Accept"),
                     Tone::Accent,
-                    Some(Message::Pair(dev.id.clone())),
+                    (dev.confirmation_sent != Some(true)).then(|| Message::Pair(dev.id.clone())),
                 ));
                 actions = actions.push(widget::compact_button(
                     paint,
@@ -498,6 +503,14 @@ impl PhoneApp {
                 ));
             }
             PairState::RequestedByLocal => {
+                if dev.confirmation_sent == Some(false) {
+                    actions = actions.push(widget::compact_button(
+                        paint,
+                        shell.t("Код збігається", "Codes match"),
+                        Tone::Accent,
+                        Some(Message::Pair(dev.id.clone())),
+                    ));
+                }
                 actions = actions.push(widget::compact_button(
                     paint,
                     shell.t("Скасувати", "Cancel"),
@@ -510,7 +523,7 @@ impl PhoneApp {
                     paint,
                     shell.t("З'єднати", "Pair"),
                     Tone::Accent,
-                    Some(Message::Pair(dev.id.clone())),
+                    (!dev.update_required).then(|| Message::Pair(dev.id.clone())),
                 ));
             }
         }

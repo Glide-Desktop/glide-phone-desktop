@@ -15,7 +15,7 @@ use crate::plugins::notifications::create_request_packet;
 use crate::plugins::share::{SharePayload, handle_share_packet};
 use crate::protocol::identity::{IdentityBody, MAX_TCP_PORT, MIN_TCP_PORT, PROTOCOL_VERSION};
 use crate::protocol::packet::{
-    NetworkPacket, PACKET_TYPE_IDENTITY, PACKET_TYPE_NOTIFICATION, PACKET_TYPE_PAIR, PACKET_TYPE_SHARE_REQUEST,
+    NetworkPacket, PACKET_TYPE_IDENTITY, PACKET_TYPE_NOTIFICATION, PACKET_TYPE_SHARE_REQUEST,
 };
 use crate::protocol::pair::PairState;
 use crate::state::PhoneManager;
@@ -32,6 +32,19 @@ static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX
 
 fn announces_usable_port(port: Option<u16>) -> bool {
     port.is_none_or(|port| (MIN_TCP_PORT..=MAX_TCP_PORT).contains(&port))
+}
+
+async fn send_heartbeat<S>(
+    stream: &mut PacketStream<S>, last_received: tokio::time::Instant,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if last_received.elapsed() >= tokio::time::Duration::from_secs(30) {
+        return Err("phone heartbeat timed out".into());
+    }
+    let packet = NetworkPacket::new(crate::protocol::packet::PACKET_TYPE_HEARTBEAT, serde_json::json!({}));
+    stream.send_packet(&packet).await
 }
 
 async fn read_plaintext_line(stream: &mut TcpStream) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
@@ -187,7 +200,9 @@ impl PhoneService {
                 // connected), and also straight to where each one was last seen: routers often
                 // drop broadcasts, and a unicast identity makes the phone dial back.
                 let (has_connected, missing) = {
-                    let mgr = mgr_broadcast.lock().await;
+                    let mut mgr = mgr_broadcast.lock().await;
+                    mgr.expire_pairings();
+                    mgr.expire_discovered(tokio::time::Duration::from_mins(1));
                     (mgr.has_any_connection(), mgr.away_paired_addresses())
                 };
                 if (!has_connected || !missing.is_empty())
@@ -270,14 +285,10 @@ impl PhoneService {
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let tls_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await??;
 
-        let peer_fp = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| compute_fingerprint(c.as_ref()));
+        let peer_cert =
+            tls_stream.get_ref().1.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
 
-        self.handle_connection_stream(tls_stream, connect_addr, peer_fp, &target_device_id, PROTOCOL_VERSION).await
+        self.handle_connection_stream(tls_stream, connect_addr, peer_cert, &target_device_id, PROTOCOL_VERSION).await
     }
 
     pub async fn handle_incoming_connection(
@@ -314,17 +325,13 @@ impl PhoneService {
         let server_name = rustls::pki_types::ServerName::try_from("kdeconnect")?;
         let tls_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, stream)).await??;
 
-        let peer_fp = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| compute_fingerprint(c.as_ref()));
+        let peer_cert =
+            tls_stream.get_ref().1.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
 
         self.handle_connection_stream(
             tls_stream,
             peer_addr,
-            peer_fp,
+            peer_cert,
             &pre_tls_identity.device_id,
             pre_tls_identity.protocol_version,
         )
@@ -332,13 +339,17 @@ impl PhoneService {
     }
 
     async fn admit(
-        &self, identity: &IdentityBody, sender: crate::state::PacketSender, fingerprint: Option<String>,
+        &self, identity: &IdentityBody, sender: crate::state::PacketSender, certificate: Vec<u8>,
     ) -> Option<(bool, String)> {
         let mut mgr = self.manager.lock().await;
         if !mgr.register_discovered(identity.device_id.clone(), &identity.device_name, identity.device_type) {
             return None;
         }
-        mgr.register_connection(identity.device_id.clone(), sender, fingerprint);
+        let fingerprint = compute_fingerprint(&certificate);
+        mgr.register_connection(identity.device_id.clone(), sender, Some(fingerprint));
+        mgr.set_peer_certificate(&identity.device_id, certificate);
+        mgr.set_explicit_pairing(&identity.device_id, identity.glide_protocol.is_some_and(|version| version >= 2));
+        mgr.set_outdated_glide_peer(&identity.device_id, identity.glide_protocol == Some(1));
         let takes_cursor =
             identity.incoming_capabilities.iter().any(|c| c == crate::edge::PACKET_TYPE_SHAREINPUTDEVICES_REQUEST);
         mgr.remember_input_receiver(&identity.device_id, takes_cursor);
@@ -357,8 +368,9 @@ impl PhoneService {
         Some((device.pair_state == PairState::Paired, device.name.clone()))
     }
 
+    #[expect(clippy::too_many_lines, reason = "the session loop keeps ownership checks and cleanup together")]
     async fn handle_connection_stream<S>(
-        &self, stream: S, peer_addr: SocketAddr, peer_fp: Option<String>, expected_id: &str, expected_version: i32,
+        &self, stream: S, peer_addr: SocketAddr, peer_cert: Option<Vec<u8>>, expected_id: &str, expected_version: i32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -382,16 +394,15 @@ impl PhoneService {
         if peer_identity.device_id != expected_id || peer_identity.protocol_version != expected_version {
             return Err("secure identity does not match discovery identity".into());
         }
-        if peer_fp.is_none() {
-            return Err("peer did not provide a certificate".into());
-        }
+        let peer_cert = peer_cert.ok_or("peer did not provide a certificate")?;
+        let peer_fp = Some(compute_fingerprint(&peer_cert));
 
         let peer_id = peer_identity.device_id.clone();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let own_sender = tx.downgrade();
 
-        let Some((is_paired, peer_name)) = self.admit(&peer_identity, tx, peer_fp.clone()).await else {
+        let Some((is_paired, peer_name)) = self.admit(&peer_identity, tx, peer_cert.clone()).await else {
             return Err("the device is not admitted: too many unpaired devices, or an unusable id".into());
         };
         tracing::info!(%peer_addr, %peer_id, "phone session established");
@@ -401,8 +412,19 @@ impl PhoneService {
             let _ = packet_stream.send_packet(&create_request_packet()).await;
         }
 
+        let heartbeat_supported = peer_identity.glide_protocol.is_some_and(|version| version >= 2);
+        let mut heartbeat = tokio::time::interval(tokio::time::Duration::from_secs(10));
+        let mut last_received = tokio::time::Instant::now();
         loop {
             tokio::select! {
+                _ = heartbeat.tick(), if heartbeat_supported => {
+                    if self.is_paired(&peer_id).await
+                        && let Err(err) = send_heartbeat(&mut packet_stream, last_received).await
+                    {
+                        tracing::warn!(%peer_id, %err, "phone heartbeat failed");
+                        break;
+                    }
+                }
                 out = rx.recv() => {
                     match out {
                         Some(packet) => {
@@ -417,16 +439,21 @@ impl PhoneService {
                 pkt = packet_stream.next_packet() => {
                     match pkt {
                         Ok(Some(packet)) => {
+                            if !self.manager.lock().await.owns_connection(&peer_id, &own_sender) {
+                                tracing::info!(%peer_id, "closing replaced phone session");
+                                break;
+                            }
                             let payload = if self.is_paired(&peer_id).await {
                                 self.receive_payload(peer_addr, &peer_id, &peer_name, &packet).await
                             } else {
                                 None
                             };
+                            last_received = tokio::time::Instant::now();
                             let response = {
                                 let mut mgr = self.manager.lock().await;
-                                if packet.packet_type == PACKET_TYPE_PAIR && !mgr.presents(&peer_id, peer_fp.as_deref()) {
-                                    tracing::warn!(%peer_addr, %peer_id, "ignoring a pairing packet from a replaced session");
-                                    continue;
+                                if !mgr.owns_connection(&peer_id, &own_sender) || !mgr.presents(&peer_id, peer_fp.as_deref()) {
+                                    tracing::warn!(%peer_addr, %peer_id, "ignoring a packet from a replaced session");
+                                    break;
                                 }
                                 mgr.handle_packet_with_payload(&peer_id, &packet, payload.as_deref())
                             };
@@ -437,11 +464,8 @@ impl PhoneService {
                                     break;
                                 }
                             };
-                            if let Some(resp) = response {
-                                let err = packet_stream.send_packet(&resp).await.is_err();
-                                if err {
-                                    break;
-                                }
+                            if let Some(resp) = response && packet_stream.send_packet(&resp).await.is_err() {
+                                break;
                             }
                         }
                         Ok(None) => break,
@@ -635,6 +659,23 @@ fn announce_shared_file(target: &Path, device: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_sends_a_packet_and_rejects_stale_connections() {
+        let (sender, receiver) = tokio::io::duplex(1024);
+        let mut sender = PacketStream::new(sender);
+        let mut receiver = PacketStream::new(receiver);
+        send_heartbeat(&mut sender, tokio::time::Instant::now()).await.unwrap();
+        assert_eq!(
+            receiver.next_packet().await.unwrap().unwrap().packet_type,
+            crate::protocol::packet::PACKET_TYPE_HEARTBEAT
+        );
+        assert!(
+            send_heartbeat(&mut sender, tokio::time::Instant::now() - tokio::time::Duration::from_secs(30))
+                .await
+                .is_err()
+        );
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("glide-phone-{name}-{}", std::process::id()));

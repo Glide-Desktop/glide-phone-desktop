@@ -14,6 +14,7 @@ pub const PACKET_TYPE_PING: &str = "kdeconnect.ping";
 pub const PACKET_TYPE_CLIPBOARD: &str = "kdeconnect.clipboard";
 pub const PACKET_TYPE_PRESENTER: &str = "kdeconnect.presenter";
 pub const PACKET_TYPE_SHARE_REQUEST: &str = "kdeconnect.share.request";
+pub const PACKET_TYPE_HEARTBEAT: &str = "glide.heartbeat";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPacket {

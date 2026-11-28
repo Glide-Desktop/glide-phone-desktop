@@ -24,6 +24,19 @@ scripts/install-local.sh   # builds, installs over /usr/bin/glide-phone, restart
 cargo build --release
 ```
 
+New Glide Phone pairings require protocol 2 on both devices. Compare the verification
+code and confirm on both sides; existing pairings are preserved. Nearby unpaired devices
+expire after a minute without discovery, while previously paired devices remain visible
+as offline.
+
+For discovery, pairing and connection diagnostics:
+
+```sh
+RUST_LOG=glide_phone=info target/debug/glide-phone --daemon
+```
+
+For an installed D-Bus-activated daemon, use `journalctl --user -f` to inspect its logs.
+
 The shared crates come from a tag of
 [glide-libs](https://github.com/Glide-Desktop/glide-libs). To build against a
 checkout of glide-libs next to this one, create `.cargo/config.toml` (ignored

@@ -89,7 +89,7 @@ pub struct IdentityBody {
 
 /// Version of the Glide extensions announced in every identity packet. The Glide Phone
 /// Android app only talks to peers that announce it; KDE Connect peers never do.
-pub const GLIDE_PROTOCOL: u32 = 1;
+pub const GLIDE_PROTOCOL: u32 = 2;
 
 impl IdentityBody {
     pub fn to_packet(&self) -> Result<NetworkPacket, serde_json::Error> {

@@ -693,6 +693,188 @@ fn a_certificate_that_changes_while_pairing_starts_the_pairing_over() {
 }
 
 #[test]
+fn glide_pairing_waits_for_both_confirmations_in_either_order() {
+    for phone_first in [false, true] {
+        let local = IdentityCert::generate("local").unwrap();
+        let phone = IdentityCert::generate("phone").unwrap();
+        let mut manager = PhoneManager::new(local_config(&local, Vec::new()), local);
+        manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        manager.register_connection("phone".into(), sender, Some(phone.fingerprint.clone()));
+        manager.set_peer_certificate("phone", phone.cert_der.clone());
+        manager.set_explicit_pairing("phone", true);
+        let request = PairBody { pair_id: Some(42), ..PairBody::request() }.to_packet().unwrap();
+        let confirmation = PairBody { pair_id: Some(42), ..PairBody::accept() }.to_packet().unwrap();
+        manager.handle_packet("phone", &request).unwrap();
+        assert_eq!(manager.devices["phone"].pair_state, PairState::RequestedByPeer);
+        assert!(manager.sorted_cards()[0].verification_code.is_some());
+        if phone_first {
+            manager.handle_packet("phone", &confirmation).unwrap();
+        } else {
+            manager.accept_pair("phone", String::new()).unwrap();
+            assert!(PairBody::from_packet(&received.try_recv().unwrap()).unwrap().pair);
+        }
+        assert!(!manager.config.paired_devices.contains_key("phone"), "one confirmation must not pair");
+        if phone_first {
+            manager.accept_pair("phone", String::new()).unwrap();
+        } else {
+            manager.handle_packet("phone", &confirmation).unwrap();
+        }
+        assert_eq!(manager.devices["phone"].pair_state, PairState::Paired);
+        assert_eq!(manager.config.paired_devices["phone"].fingerprint, phone.fingerprint);
+    }
+}
+
+#[test]
+fn locally_initiated_glide_pairing_requires_separate_confirmation() {
+    let local = IdentityCert::generate("local").unwrap();
+    let phone = IdentityCert::generate("phone").unwrap();
+    let mut manager = PhoneManager::new(local_config(&local, Vec::new()), local);
+    manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some(phone.fingerprint.clone()));
+    manager.set_peer_certificate("phone", phone.cert_der);
+    manager.set_explicit_pairing("phone", true);
+    manager.accept_pair("phone", String::new()).unwrap();
+    let request = PairBody::from_packet(&received.try_recv().unwrap()).unwrap();
+    assert!(request.timestamp.is_some());
+    let response = PairBody { pair_id: request.pair_id, ..PairBody::accept() }.to_packet().unwrap();
+    manager.handle_packet("phone", &response).unwrap();
+    assert_eq!(manager.devices["phone"].pair_state, PairState::RequestedByLocal);
+    assert!(!manager.config.paired_devices.contains_key("phone"));
+    manager.accept_pair("phone", String::new()).unwrap();
+    assert_eq!(manager.devices["phone"].pair_state, PairState::Paired);
+}
+
+#[test]
+fn outdated_glide_phone_cannot_be_newly_paired() {
+    let cert = IdentityCert::generate("local").unwrap();
+    let mut manager = PhoneManager::new(local_config(&cert, Vec::new()), cert);
+    manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some("fingerprint".into()));
+    manager.set_outdated_glide_peer("phone", true);
+    assert!(manager.accept_pair("phone", String::new()).is_err());
+    manager.handle_packet("phone", &PairBody::request().to_packet().unwrap()).unwrap();
+    assert!(!PairBody::from_packet(&received.try_recv().unwrap()).unwrap().pair);
+    assert_eq!(manager.devices["phone"].pair_state, PairState::Unpaired);
+    assert!(manager.config.paired_devices.is_empty());
+}
+
+#[test]
+fn discovery_expiry_keeps_paired_and_connected_devices() {
+    let cert = IdentityCert::generate("local").unwrap();
+    let mut manager = PhoneManager::new(local_config(&cert, Vec::new()), cert);
+    for id in ["offline", "connected", "paired"] {
+        manager.register_discovered(id.into(), id, DeviceType::Phone);
+    }
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("connected".into(), sender, Some("fingerprint".into()));
+    manager.accept_pair("paired", "fingerprint".into()).unwrap();
+    manager.expire_discovered(std::time::Duration::ZERO);
+    assert!(!manager.devices.contains_key("offline"));
+    assert!(manager.devices.contains_key("connected"));
+    assert!(manager.devices.contains_key("paired"));
+    assert!(manager.config.paired_devices.contains_key("paired"));
+}
+
+#[test]
+fn forgotten_offline_device_without_discovery_is_expired() {
+    use glide_phone::config::PairedDevice;
+    let cert = IdentityCert::generate("local").unwrap();
+    let saved = PairedDevice { id: "old".into(), name: "Old phone".into(), fingerprint: "fingerprint".into() };
+    let mut manager = PhoneManager::new(local_config(&cert, vec![saved]), cert);
+    manager.reject_pair("old").unwrap();
+    manager.expire_discovered(std::time::Duration::from_mins(1));
+    assert!(!manager.devices.contains_key("old"));
+}
+
+#[test]
+fn changed_certificate_invalidates_both_explicit_confirmations() {
+    let local = IdentityCert::generate("local").unwrap();
+    let phone = IdentityCert::generate("phone").unwrap();
+    let replacement = IdentityCert::generate("replacement").unwrap();
+    let mut manager = PhoneManager::new(local_config(&local, Vec::new()), local);
+    manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some(phone.fingerprint.clone()));
+    manager.set_peer_certificate("phone", phone.cert_der);
+    manager.set_explicit_pairing("phone", true);
+    let request = manager.accept_pair("phone", String::new()).unwrap();
+    manager.accept_pair("phone", String::new()).unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some(replacement.fingerprint));
+    manager.set_peer_certificate("phone", replacement.cert_der);
+    let old_id = PairBody::from_packet(&request).unwrap().pair_id;
+    manager.handle_packet("phone", &PairBody { pair_id: old_id, ..PairBody::accept() }.to_packet().unwrap()).unwrap();
+    assert_eq!(manager.devices["phone"].pair_state, PairState::Unpaired);
+    assert!(!manager.config.paired_devices.contains_key("phone"));
+}
+
+#[test]
+fn replaced_connection_cannot_process_packets() {
+    let local = IdentityCert::generate("local").unwrap();
+    let mut manager = PhoneManager::new(local_config(&local, Vec::new()), local);
+    manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    let (old, _old_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let old_sender = old.downgrade();
+    manager.register_connection("phone".into(), old, Some("same certificate".into()));
+    let (new, _new_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let new_sender = new.downgrade();
+    manager.register_connection("phone".into(), new, Some("same certificate".into()));
+    assert!(!manager.owns_connection("phone", &old_sender));
+    assert!(manager.owns_connection("phone", &new_sender));
+    manager.unregister_connection("phone", &old_sender);
+    assert!(manager.is_connected("phone"));
+}
+
+#[test]
+fn delayed_responses_do_not_confirm_or_cancel_a_new_pairing_attempt() {
+    let local = IdentityCert::generate("local").unwrap();
+    let phone = IdentityCert::generate("phone").unwrap();
+    let mut manager = PhoneManager::new(local_config(&local, Vec::new()), local);
+    manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some(phone.fingerprint));
+    manager.set_peer_certificate("phone", phone.cert_der);
+    manager.set_explicit_pairing("phone", true);
+    let old = PairBody::from_packet(&manager.accept_pair("phone", String::new()).unwrap()).unwrap().pair_id;
+    manager.reject_pair("phone").unwrap();
+    let current = PairBody::from_packet(&manager.accept_pair("phone", String::new()).unwrap()).unwrap().pair_id;
+    assert_ne!(old, current);
+    manager.accept_pair("phone", String::new()).unwrap();
+    for response in [PairBody::accept(), PairBody::reject()] {
+        manager.handle_packet("phone", &PairBody { pair_id: old, ..response }.to_packet().unwrap()).unwrap();
+        assert_eq!(manager.devices["phone"].pair_state, PairState::RequestedByLocal);
+    }
+    manager.handle_packet("phone", &PairBody { pair_id: current, ..PairBody::accept() }.to_packet().unwrap()).unwrap();
+    assert_eq!(manager.devices["phone"].pair_state, PairState::Paired);
+}
+
+#[test]
+fn pairing_is_rejected_if_it_cannot_be_saved() {
+    let local = IdentityCert::generate("local").unwrap();
+    let phone = IdentityCert::generate("phone").unwrap();
+    let mut config = local_config(&local, Vec::new());
+    config.config_path = Some("/dev/null/phone.json".into());
+    let mut manager = PhoneManager::new(config, local);
+    manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some(phone.fingerprint));
+    manager.set_peer_certificate("phone", phone.cert_der);
+    manager.set_explicit_pairing("phone", true);
+    manager
+        .handle_packet("phone", &PairBody { pair_id: Some(42), ..PairBody::request() }.to_packet().unwrap())
+        .unwrap();
+    manager.handle_packet("phone", &PairBody { pair_id: Some(42), ..PairBody::accept() }.to_packet().unwrap()).unwrap();
+    assert!(manager.accept_pair("phone", String::new()).is_err());
+    assert_eq!(manager.devices["phone"].pair_state, PairState::Unpaired);
+    assert!(!manager.config.paired_devices.contains_key("phone"));
+    assert!(PairBody::from_packet(&received.try_recv().unwrap()).unwrap().pair);
+    assert!(!PairBody::from_packet(&received.try_recv().unwrap()).unwrap().pair);
+}
+
+#[test]
 fn phone_manager_pairing_and_state() {
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
     let mut manager = PhoneManager::new(local_config(&cert, Vec::new()), cert);
@@ -735,6 +917,13 @@ fn phone_manager_pairing_and_state() {
     manager.unregister_connection("phone_1", &replacement_sender);
     assert!(!manager.is_connected("phone_1"));
 
+    let _ = manager.handle_packet("phone_1", &pair_req).expect("handle pair");
+    assert_eq!(manager.devices["phone_1"].pair_state, PairState::Unpaired);
+    assert!(!manager.config.paired_devices.contains_key("phone_1"), "a disconnected request cannot be accepted");
+
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone_1".to_string(), sender, Some("AA:BB:CC".to_string()));
+    manager.accept_pair("phone_1", String::new()).expect("request again");
     let _ = manager.handle_packet("phone_1", &pair_req).expect("handle pair");
     assert_eq!(manager.config.paired_devices["phone_1"].fingerprint, "AA:BB:CC");
     assert_eq!(manager.devices["phone_1"].pair_state, PairState::Paired);
