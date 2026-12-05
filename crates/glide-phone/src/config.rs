@@ -19,6 +19,9 @@ pub struct PairedDevice {
     pub id: String,
     pub name: String,
     pub fingerprint: String,
+    /// When the phone was last connected (seconds since the epoch), for "last seen".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

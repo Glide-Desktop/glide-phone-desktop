@@ -21,8 +21,8 @@ pub struct Panels {
     pub phone_volumes: PhoneVolumes,
     pub phone_actions: PhoneActions,
     pub device_names: std::collections::HashMap<String, String>,
-    /// Paired phones that are connected now.
-    pub reachable: Vec<String>,
+    /// The phone picked in the sidebar, while it is paired and connected.
+    pub device: Option<String>,
     pad_down: bool,
     pad_last: Option<glide_sdk::iced::Point>,
     pad_travel: f32,
@@ -44,6 +44,10 @@ pub struct Panels {
     pub files_allowed: Option<bool>,
     /// Whether new screenshots go to the phones; read from the daemon once.
     pub send_screenshots: Option<bool>,
+    /// This computer's name as the phones see it; read from the daemon once.
+    pub computer_name: Option<String>,
+    /// Whether the daemon starts at login; read once.
+    pub autostart: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,12 +76,14 @@ pub enum PanelMessage {
     CloseThread,
     SmsDraft(String),
     SendSms,
-    /// Off → left → right → top → bottom → off.
-    CycleShareEdge,
+    /// "" (off), "left", "right", "top" or "bottom".
+    ShareEdge(&'static str),
     /// Let phones browse this computer's home folder, or stop it.
     ToggleComputerFiles,
     /// Send new screenshots to the phones, or stop.
     ToggleScreenshots,
+    /// Start the daemon at login, or stop.
+    ToggleAutostart,
     /// (device, stream, volume 0..=max) — the phone's own volume (Glide only).
     PhoneVolume(String, String, f32),
     PhoneMute(String, String, bool),
@@ -117,16 +123,24 @@ impl Panels {
                 };
                 self.input(serde_json::json!({ "scroll": true, "dx": dx, "dy": dy }));
             }
-            PanelMessage::Typed(text) => self.typed = text,
-            PanelMessage::SendTyped => {
-                let text = std::mem::take(&mut self.typed);
-                if !text.is_empty() {
-                    self.input(serde_json::json!({ "key": text }));
+            PanelMessage::Typed(text) => {
+                // Live typing: every edit goes to the phone at once.
+                let (erase, append) = typing_diff(&self.typed, &text);
+                for _ in 0..erase {
+                    self.input(serde_json::json!({ "specialKey": 1 }));
                 }
+                if !append.is_empty() {
+                    self.input(serde_json::json!({ "key": append }));
+                }
+                self.typed = text;
+            }
+            PanelMessage::SendTyped => {
+                self.input(serde_json::json!({ "specialKey": 12 }));
+                self.typed.clear();
             }
             PanelMessage::Special(key) => self.input(serde_json::json!({ "specialKey": key })),
             PanelMessage::Ping => {
-                if let Some(device) = self.reachable.first() {
+                if let Some(device) = self.device.as_ref() {
                     if let Some(proxy) = proxy() {
                         let _ = proxy.ping(device);
                     } else if let Some(manager) = global_manager()
@@ -139,7 +153,7 @@ impl Panels {
             PanelMessage::ShareDraft(text) => self.share_draft = text,
             PanelMessage::Share => {
                 let text = std::mem::take(&mut self.share_draft);
-                if let Some(device) = self.reachable.first().cloned()
+                if let Some(device) = self.device.clone()
                     && !text.trim().is_empty()
                 {
                     share_to_phone(&device, text.trim());
@@ -150,11 +164,17 @@ impl Panels {
                     glide_sdk::iced::clipboard::read().map(|text| Message::Panel(PanelMessage::ClipboardRead(text)))
                 );
             }
-            PanelMessage::CycleShareEdge => self.cycle_share_edge(),
+            PanelMessage::ShareEdge(edge) => self.set_share_edge(edge),
             PanelMessage::ToggleComputerFiles => self.toggle_computer_files(),
             PanelMessage::ToggleScreenshots => self.toggle_screenshots(),
+            PanelMessage::ToggleAutostart => {
+                let next = !self.autostart.unwrap_or(false);
+                if crate::autostart::set(next).is_ok() {
+                    self.autostart = Some(next);
+                }
+            }
             PanelMessage::ClipboardRead(text) => {
-                if let (Some(text), Some(device)) = (text.filter(|t| !t.is_empty()), self.reachable.first()) {
+                if let (Some(text), Some(device)) = (text.filter(|t| !t.is_empty()), self.device.as_ref()) {
                     if let Some(proxy) = proxy() {
                         let _ = proxy.set_clipboard(device, &text);
                     } else if let Some(manager) = global_manager()
@@ -169,10 +189,7 @@ impl Panels {
         Ok(Task::none())
     }
 
-    fn cycle_share_edge(&mut self) {
-        let current = self.share_edge.clone().unwrap_or_default();
-        let order = ["", "left", "right", "top", "bottom"];
-        let next = order[(order.iter().position(|e| *e == current).unwrap_or(0) + 1) % order.len()];
+    fn set_share_edge(&mut self, next: &str) {
         let ok = if let Some(proxy) = proxy() {
             proxy.set_share_input_edge(next).unwrap_or(false)
         } else if let Some(manager) = global_manager()
@@ -239,7 +256,7 @@ impl Panels {
             }
             PanelMessage::OpenThread(thread) => {
                 self.open_thread = Some(thread);
-                if let Some(device) = self.reachable.first() {
+                if let Some(device) = self.device.as_ref() {
                     if let Some(proxy) = proxy() {
                         let _ = proxy.request_sms_thread(device, thread);
                     } else if let Some(manager) = global_manager()
@@ -308,25 +325,34 @@ impl Panels {
         Task::none()
     }
 
+    /// The overview's parts for the selected phone: its media, its volume, sending to it.
     #[must_use]
-    pub fn view<'a>(&'a self, shell: &'a Shell<Message>) -> Vec<Element<'a, Message>> {
+    pub fn overview<'a>(&'a self, shell: &'a Shell<Message>) -> Vec<Element<'a, Message>> {
+        let Some(device) = self.device.as_ref() else { return Vec::new() };
         let mut sections = Vec::new();
-        if self.phone_actions.values().any(|actions| !actions.is_empty()) {
-            sections.push(phone_actions_group(self, shell));
+        if let Some(players) = self.phone_media.get(device).filter(|players| !players.is_empty()) {
+            sections.push(phone_media_group(device, players, shell));
         }
-        if self.phone_volumes.values().any(|sinks| !sinks.is_empty()) {
-            sections.push(phone_volume_group(self, shell));
+        if let Some(sinks) = self.phone_volumes.get(device).filter(|sinks| !sinks.is_empty()) {
+            sections.push(phone_volume_group(device, sinks, shell));
         }
-        if self.phone_media.values().any(|players| !players.is_empty()) {
-            sections.push(phone_media_group(self, shell));
-        }
-        if !self.reachable.is_empty() {
-            if self.inbox().is_some_and(|inbox| !inbox.threads.is_empty()) {
-                sections.push(messages_group(self, shell));
+        sections.push(send_group(self, shell));
+        sections
+    }
+
+    /// The control page: touchpad and keys and the phone's actions (while it is connected),
+    /// then this computer's own settings: the shared cursor's edge and what the phone may reach.
+    #[must_use]
+    pub fn control<'a>(&'a self, shell: &'a Shell<Message>) -> Vec<Element<'a, Message>> {
+        let mut sections = Vec::new();
+        if let Some(device) = self.device.as_ref() {
+            sections.push(control_group(self, device, shell));
+            if let Some(actions) = self.phone_actions.get(device).filter(|actions| !actions.is_empty()) {
+                sections.push(phone_actions_group(device, actions, shell));
             }
-            sections.push(control_group(self, shell));
         }
-        sections.push(commands_group(self, shell));
+        sections.push(edge_group(self, shell));
+        sections.push(access_group(self, shell));
         sections
     }
 }
@@ -334,6 +360,20 @@ impl Panels {
 impl Panels {
     /// After each refresh: load names and, once per phone, ask for its conversations.
     pub fn refreshed(&mut self) {
+        if self.autostart.is_none() {
+            self.autostart = Some(crate::autostart::enabled());
+        }
+        if self.computer_name.is_none() {
+            // Empty when the running daemon predates `DeviceName`; asked once either way.
+            self.computer_name = Some(if let Some(proxy) = proxy() {
+                proxy.device_name().unwrap_or_default()
+            } else {
+                global_manager()
+                    .and_then(|m| m.try_lock().ok())
+                    .map(|g| g.config.device_name.clone())
+                    .unwrap_or_default()
+            });
+        }
         if self.send_screenshots.is_none() {
             self.send_screenshots = Some(if let Some(proxy) = proxy() {
                 proxy.send_screenshots().unwrap_or(false)
@@ -358,7 +398,7 @@ impl Panels {
                     .map_or_else(String::new, |e| e.name().to_string())
             });
         }
-        let Some(device) = self.reachable.first().cloned() else { return };
+        let Some(device) = self.device.clone() else { return };
         self.names = crate::plugins::contacts::names(&crate::plugins::contacts::book_dir(&device));
         if self.sms_asked.insert(device.clone()) {
             if let Some(proxy) = proxy() {
@@ -372,12 +412,18 @@ impl Panels {
     }
 
     fn inbox(&self) -> Option<&crate::plugins::sms::Inbox> {
-        self.sms.get(self.reachable.first()?)
+        self.sms.get(self.device.as_ref()?)
+    }
+
+    /// Unread messages of the selected phone, all conversations together.
+    #[must_use]
+    pub fn unread(&self) -> usize {
+        self.inbox().map_or(0, |inbox| inbox.threads.keys().map(|thread| inbox.unread(*thread)).sum())
     }
 
     fn send_sms(&mut self) {
         let text = std::mem::take(&mut self.sms_draft);
-        let (Some(device), Some(thread)) = (self.reachable.first().cloned(), self.open_thread) else { return };
+        let (Some(device), Some(thread)) = (self.device.clone(), self.open_thread) else { return };
         let Some(addresses) =
             self.inbox().and_then(|i| i.threads.get(&thread)).and_then(|t| t.last()).map(|m| m.addresses.clone())
         else {
@@ -397,7 +443,7 @@ impl Panels {
 
     /// Sends a mousepad request to the first reachable phone.
     fn input(&self, body: serde_json::Value) {
-        let Some(device) = self.reachable.first() else { return };
+        let Some(device) = self.device.as_ref() else { return };
         if let Some(proxy) = proxy() {
             let _ = proxy.control_phone_input(device, &body.to_string());
         } else if let Some(manager) = global_manager()
@@ -406,6 +452,15 @@ impl Panels {
             let _ = guard.control_phone_input(device, body);
         }
     }
+}
+
+/// What turns `old` into `new` at the end of the phone's field: backspaces, then text.
+// shortcut: an edit in the middle is retyped from the first changed character, which matches
+// the phone only while its caret stays at the end; a key-by-key capture would lift that.
+#[must_use]
+pub fn typing_diff(old: &str, new: &str) -> (usize, String) {
+    let common = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).count();
+    (old.chars().count() - common, new.chars().skip(common).collect())
 }
 
 /// A link opens in the phone's browser; other text arrives as shared text.
@@ -462,15 +517,22 @@ pub fn remove_command(key: &str) {
     }
 }
 
+/// Inner padding for content that is not a `ListRow` inside a group's card.
+fn padded<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content).padding(Padding::from([10.0, 14.0])).width(Fill).into()
+}
+
 /// Commands the phone can run on this computer (KDE Connect's Run command settings).
-fn commands_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+#[must_use]
+pub fn commands_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
     let paint = shell.paint();
     let mut group = widget::Group::new(paint)
         .title(shell.t("Команди для телефону", "Commands for the phone"))
         .description(shell.t(
             "Телефон може запускати ці команди на комп’ютері й бачити їхній вивід",
             "The phone can run these commands on this computer and see their output",
-        ));
+        ))
+        .stacked_header(true);
     for item in &panels.commands {
         group = group.push(widget::ListRow::new(paint, &item.name).subtitle(item.command.as_str()).suffix(
             widget::icon_button(
@@ -501,152 +563,200 @@ fn commands_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<
         )],
     ]
     .spacing(8);
-    group.push(editor).into()
+    group.push(padded(editor)).into()
 }
 
-/// Players running on the phone, with their controls (KDE Connect's media remote).
 /// The phone's own actions, run from here (Glide only).
-fn phone_actions_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+fn phone_actions_group<'a>(
+    device: &'a str, actions: &'a [crate::plugins::runcommand::PhoneAction], shell: &'a Shell<Message>,
+) -> Element<'a, Message> {
     let paint = shell.paint();
-    let mut group = widget::Group::new(paint).title(shell.t("Дії телефону", "Phone actions"));
-    for (device, actions) in &panels.phone_actions {
-        let mut buttons = row![].spacing(8);
-        for action in actions {
-            buttons = buttons.push(widget::compact_button(
-                paint,
-                &action.name,
-                Tone::Neutral,
-                Some(Message::Panel(PanelMessage::PhoneAction(device.clone(), action.key.clone()))),
-            ));
-        }
-        group = group.push(buttons.wrap());
+    let mut buttons = row![].spacing(8);
+    for action in actions {
+        buttons = buttons.push(widget::compact_button(
+            paint,
+            &action.name,
+            Tone::Neutral,
+            Some(Message::Panel(PanelMessage::PhoneAction(device.to_string(), action.key.clone()))),
+        ));
     }
-    group.into()
+    widget::Group::new(paint).title(shell.t("Дії телефону", "Phone actions")).push(padded(buttons.wrap())).into()
 }
 
 /// The phone's own volumes, set from here (Glide only).
-fn phone_volume_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+fn phone_volume_group<'a>(
+    device: &'a str, sinks: &'a [crate::plugins::phone_volume::PhoneSink], shell: &'a Shell<Message>,
+) -> Element<'a, Message> {
     let paint = shell.paint();
     let mut group = widget::Group::new(paint).title(shell.t("Гучність телефону", "Phone volume"));
-    for (device, sinks) in &panels.phone_volumes {
-        for sink in sinks {
-            #[allow(clippy::cast_precision_loss)]
-            let (value, max) = (sink.volume as f32, sink.max_volume as f32);
-            let (dev, name) = (device.clone(), sink.name.clone());
-            let slider = widget::slider(paint, 0.0..=max, value, move |v| {
-                Message::Panel(PanelMessage::PhoneVolume(dev.clone(), name.clone(), v))
-            });
-            let mute = widget::compact_button(
-                paint,
-                if sink.muted { "🔇" } else { "🔊" },
-                Tone::Neutral,
-                Some(Message::Panel(PanelMessage::PhoneMute(device.clone(), sink.name.clone(), !sink.muted))),
-            );
-            let label = if sink.description.is_empty() { sink.name.clone() } else { sink.description.clone() };
-            group = group.push(
-                widget::ListRow::new(paint, label)
-                    .subtitle(format!("{}%", sink.volume * 100 / sink.max_volume.max(1)))
-                    .suffix(mute),
-            );
-            group = group.push(slider);
-        }
+    for sink in sinks {
+        #[allow(clippy::cast_precision_loss)]
+        let (value, max) = (sink.volume as f32, sink.max_volume as f32);
+        let (dev, name) = (device.to_string(), sink.name.clone());
+        let slider = widget::slider(paint, 0.0..=max, value, move |v| {
+            Message::Panel(PanelMessage::PhoneVolume(dev.clone(), name.clone(), v))
+        });
+        let mute = widget::compact_button(
+            paint,
+            if sink.muted { "🔇" } else { "🔊" },
+            Tone::Neutral,
+            Some(Message::Panel(PanelMessage::PhoneMute(device.to_string(), sink.name.clone(), !sink.muted))),
+        );
+        let label = if sink.description.is_empty() { sink.name.as_str() } else { sink.description.as_str() };
+        let line = row![
+            container(text(label, TextStyle::CALL)).width(120.0),
+            slider,
+            container(text(format!("{}%", sink.volume * 100 / sink.max_volume.max(1)), TextStyle::CAP)).width(40.0),
+            mute,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        group = group.push(padded(line));
     }
     group.into()
 }
 
-fn phone_media_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+/// Players running on the phone, with their controls (KDE Connect's media remote).
+fn phone_media_group<'a>(
+    device: &'a str, players: &'a BTreeMap<String, crate::plugins::remote_media::RemotePlayer>,
+    shell: &'a Shell<Message>,
+) -> Element<'a, Message> {
     let paint = shell.paint();
     let mut group = widget::Group::new(paint).title(shell.t("Медіа на телефоні", "Media on the phone"));
-    for (device, players) in &panels.phone_media {
-        for player in players.values() {
-            let title = if player.title.is_empty() { player.player.clone() } else { player.title.clone() };
-            let mut subtitle = [player.artist.as_str(), player.player.as_str()]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if let Some(name) = panels.device_names.get(device) {
-                subtitle = format!("{subtitle} — {name}");
-            }
-            let button = |label: &'a str, action: &'static str, enabled: bool| {
-                widget::compact_button(
-                    paint,
-                    label,
-                    Tone::Neutral,
-                    enabled.then(|| {
-                        Message::Panel(PanelMessage::PhoneMedia(device.clone(), player.player.clone(), action))
-                    }),
-                )
-            };
-            let controls = row![
-                button("⏮", "Previous", player.can_go_previous),
-                button(if player.is_playing { "⏸" } else { "▶" }, "PlayPause", true),
-                button("⏭", "Next", player.can_go_next),
-            ]
-            .spacing(6);
-            group = group.push(widget::ListRow::new(paint, title).subtitle(subtitle).suffix(controls));
-        }
+    for player in players.values() {
+        let title = if player.title.is_empty() { player.player.clone() } else { player.title.clone() };
+        let subtitle = [player.artist.as_str(), player.player.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let button = |label: &'a str, action: &'static str, enabled: bool| {
+            widget::compact_button(
+                paint,
+                label,
+                Tone::Neutral,
+                enabled.then(|| {
+                    Message::Panel(PanelMessage::PhoneMedia(device.to_string(), player.player.clone(), action))
+                }),
+            )
+        };
+        let controls = row![
+            button("⏮", "Previous", player.can_go_previous),
+            button(if player.is_playing { "⏸" } else { "▶" }, "PlayPause", true),
+            button("⏭", "Next", player.can_go_next),
+        ]
+        .spacing(6);
+        group = group.push(widget::ListRow::new(paint, title).subtitle(subtitle).suffix(controls));
     }
     group.into()
 }
 
-/// What this computer lets the phone do: the shared cursor's edge, its files, its screenshots.
-fn settings_rows<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+/// Text or a link for the phone, this computer's clipboard, and a ping.
+fn send_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
     let paint = shell.paint();
-    // Moving the cursor past this screen edge carries it (and the keyboard) to the phone.
-    let edge_label = match panels.share_edge.as_deref().unwrap_or_default() {
-        "left" => shell.t("Курсор на телефон: зліва", "Cursor to the phone: left edge"),
-        "right" => shell.t("Курсор на телефон: справа", "Cursor to the phone: right edge"),
-        "top" => shell.t("Курсор на телефон: зверху", "Cursor to the phone: top edge"),
-        "bottom" => shell.t("Курсор на телефон: знизу", "Cursor to the phone: bottom edge"),
-        _ => shell.t("Курсор на телефон: вимкнено", "Cursor to the phone: off"),
-    };
-    let edge = row![
-        widget::compact_button(paint, edge_label, Tone::Neutral, Some(Message::Panel(PanelMessage::CycleShareEdge))),
-        glide_sdk::iced::widget::text(shell.t("Ctrl+Alt+Esc повертає курсор", "Ctrl+Alt+Esc brings it back")).size(12),
+    let draft = row![
+        widget::text_field(
+            paint,
+            shell.t("Текст або посилання для телефону", "Text or link for the phone"),
+            &panels.share_draft,
+            |v| { Message::Panel(PanelMessage::ShareDraft(v)) }
+        ),
+        widget::compact_button(
+            paint,
+            shell.t("Надіслати", "Send"),
+            Tone::Tonal,
+            (!panels.share_draft.trim().is_empty()).then_some(Message::Panel(PanelMessage::Share))
+        ),
     ]
     .spacing(8)
-    .align_y(glide_sdk::iced::Alignment::Center);
-    // The phone may browse this computer's home folder (hidden files never).
-    let files_label = if panels.files_allowed.unwrap_or(false) {
-        shell.t("Файли комп’ютера на телефоні: увімкнено", "This computer's files on the phone: on")
-    } else {
-        shell.t("Файли комп’ютера на телефоні: вимкнено", "This computer's files on the phone: off")
-    };
-    let files = widget::compact_button(
-        paint,
-        files_label,
-        Tone::Neutral,
-        Some(Message::Panel(PanelMessage::ToggleComputerFiles)),
-    );
-    let shots_label = if panels.send_screenshots.unwrap_or(false) {
-        shell.t("Нові знімки екрана на телефон: увімкнено", "New screenshots to the phone: on")
-    } else {
-        shell.t("Нові знімки екрана на телефон: вимкнено", "New screenshots to the phone: off")
-    };
-    let shots = widget::compact_button(
-        paint,
-        shots_label,
-        Tone::Neutral,
-        Some(Message::Panel(PanelMessage::ToggleScreenshots)),
-    );
-    column![edge, files, shots].spacing(10).into()
+    .align_y(Alignment::Center);
+    let more = row![
+        widget::compact_button(
+            paint,
+            shell.t("Надіслати буфер обміну", "Send the clipboard"),
+            Tone::Neutral,
+            Some(Message::Panel(PanelMessage::SendClipboard))
+        ),
+        widget::compact_button(paint, "Ping", Tone::Neutral, Some(Message::Panel(PanelMessage::Ping))),
+    ]
+    .spacing(8);
+    widget::Group::new(paint)
+        .title(shell.t("Надіслати на телефон", "Send to the phone"))
+        .push(padded(column![draft, more].spacing(10)))
+        .into()
 }
 
-/// KDE Connect's remote input for the phone: a touchpad, typing and special keys.
-fn control_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
-    use glide_sdk::iced::widget::{container, mouse_area, text};
+/// Moving the cursor past this screen edge carries it (and the keyboard) to the phone.
+fn edge_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
     let paint = shell.paint();
-    let device = panels.reachable.first().and_then(|id| panels.device_names.get(id)).cloned().unwrap_or_default();
+    let options = [
+        ("", shell.t("Вимкнено", "Off")),
+        ("left", shell.t("Зліва", "Left")),
+        ("right", shell.t("Справа", "Right")),
+        ("top", shell.t("Зверху", "Top")),
+        ("bottom", shell.t("Знизу", "Bottom")),
+    ];
+    let current =
+        options.iter().map(|(edge, _)| *edge).find(|edge| panels.share_edge.as_deref() == Some(*edge)).unwrap_or("");
+    widget::Group::new(paint)
+        .title(shell.t("Курсор на телефон", "Cursor to the phone"))
+        .description(shell.t(
+            "Доведіть курсор до краю екрана — миша й клавіатура перейдуть на телефон. Ctrl+Alt+Esc повертає курсор.",
+            "Push the cursor past a screen edge and the mouse and keyboard go to the phone. Ctrl+Alt+Esc brings it back.",
+        ))
+        .stacked_header(true)
+        .push(padded(widget::segmented_fill(paint, &options, current, |edge| {
+            Message::Panel(PanelMessage::ShareEdge(edge))
+        })))
+        .into()
+}
+
+/// What the phone may reach on this computer: its home folder and new screenshots.
+fn access_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+    let paint = shell.paint();
+    widget::Group::new(paint)
+        .title(shell.t("Доступ телефону", "What the phone may reach"))
+        .push(widget::switch_row(
+            paint,
+            shell.t("Файли комп’ютера на телефоні", "This computer's files on the phone"),
+            Some(shell.t("Лише домашня тека, без прихованих", "Only the home folder, no hidden files")),
+            panels.files_allowed.unwrap_or(false),
+            Some(|_| Message::Panel(PanelMessage::ToggleComputerFiles)),
+        ))
+        .push(widget::switch_row(
+            paint,
+            shell.t("Нові знімки екрана на телефон", "New screenshots to the phone"),
+            Some(shell.t("З теки «Зображення»", "From the Pictures folder")),
+            panels.send_screenshots.unwrap_or(false),
+            Some(|_| Message::Panel(PanelMessage::ToggleScreenshots)),
+        ))
+        .into()
+}
+
+/// KDE Connect's remote input for the phone: a touchpad, live typing and special keys.
+fn control_group<'a>(panels: &'a Panels, device: &'a str, shell: &'a Shell<Message>) -> Element<'a, Message> {
+    use glide_sdk::iced::widget::mouse_area;
+    let paint = shell.paint();
     let pad = mouse_area(
-        container(text(shell.t("Сенсорна панель телефону", "Phone touchpad")).size(13))
-            .center_x(glide_sdk::iced::Fill)
-            .center_y(140.0)
-            .style(move |_| glide_sdk::iced::widget::container::Style {
-                background: Some(paint.fill_2().into()),
-                border: glide_sdk::iced::Border { radius: 12.0.into(), ..Default::default() },
-                ..Default::default()
-            }),
+        container(
+            column![
+                text(shell.t("Сенсорна панель телефону", "Phone touchpad"), TextStyle::CALL),
+                text(
+                    shell.t("Клік — дотик, коліщатко — прокрутка", "Click to tap, scroll with the wheel"),
+                    TextStyle::CAP
+                )
+                .color(paint.fg_2()),
+            ]
+            .spacing(4)
+            .align_x(Alignment::Center),
+        )
+        .center_x(Fill)
+        .center_y(180.0)
+        .style(move |_| glide_sdk::iced::widget::container::Style {
+            background: Some(paint.fill_2().into()),
+            border: glide_sdk::iced::Border { radius: 12.0.into(), ..Default::default() },
+            ..Default::default()
+        }),
     )
     .on_press(Message::Panel(PanelMessage::PadPress))
     .on_release(Message::Panel(PanelMessage::PadRelease))
@@ -658,62 +768,78 @@ fn control_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'
     };
     let keys =
         row![key("←", 4), key("↑", 5), key("↓", 7), key("→", 6), key("⌫", 1), key("⏎", 12), key("Esc", 14)].spacing(6);
-    let typing = row![
-        widget::text_field(
-            paint,
-            shell.t("Надрукувати на телефоні", "Type on the phone"),
+    let typing = widget::field(
+        paint,
+        glide_sdk::iced::widget::text_input(
+            shell.t(
+                "Друкуйте тут — текст одразу з’являється на телефоні",
+                "Type here: it appears on the phone as you type",
+            ),
             &panels.typed,
-            |v| { Message::Panel(PanelMessage::Typed(v)) }
-        ),
-        widget::compact_button(
+        )
+        .on_input(|v| Message::Panel(PanelMessage::Typed(v)))
+        .on_submit(Message::Panel(PanelMessage::SendTyped)),
+    );
+    let mut group = widget::Group::new(paint).title(shell.t("Миша й клавіатура", "Mouse and keyboard"));
+    if panels.keyboard_off.get(device).copied().unwrap_or(false) {
+        group =
+            group.description(shell.t("клавіатура телефону зараз недоступна", "the phone's keyboard is unavailable"));
+    }
+    group.push(padded(column![pad, typing, keys].spacing(10))).into()
+}
+
+/// This computer as the phones see it, and whether the daemon starts at login.
+#[must_use]
+pub fn computer_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+    let paint = shell.paint();
+    let mut group = widget::Group::new(paint).title(shell.t("Цей комп’ютер", "This computer"));
+    if let Some(name) = panels.computer_name.as_deref().filter(|name| !name.is_empty()) {
+        group = group.push(
+            widget::ListRow::new(paint, shell.t("Ім’я в мережі", "Name on the network"))
+                .subtitle(shell.t("Ім’я користувача й комп’ютера", "Your user and computer name"))
+                .suffix(text(name, TextStyle::CALL).color(paint.fg_2())),
+        );
+    }
+    group
+        .push(widget::switch_row(
             paint,
-            shell.t("Надрукувати", "Type"),
-            Tone::Tonal,
-            Some(Message::Panel(PanelMessage::SendTyped))
-        ),
-    ]
-    .spacing(8);
-    let share = row![
-        widget::text_field(
-            paint,
-            shell.t("Текст або посилання для телефону", "Text or link for the phone"),
-            &panels.share_draft,
-            |v| { Message::Panel(PanelMessage::ShareDraft(v)) }
-        ),
-        widget::compact_button(
-            paint,
-            shell.t("Надіслати", "Send"),
-            Tone::Tonal,
-            Some(Message::Panel(PanelMessage::Share))
-        ),
-        widget::compact_button(paint, "Ping", Tone::Neutral, Some(Message::Panel(PanelMessage::Ping))),
-        widget::compact_button(
-            paint,
-            shell.t("Буфер обміну", "Clipboard"),
-            Tone::Neutral,
-            Some(Message::Panel(PanelMessage::SendClipboard))
-        ),
-    ]
-    .spacing(8);
-    let settings = settings_rows(panels, shell);
-    let keyboard_off = panels.reachable.first().and_then(|id| panels.keyboard_off.get(id)).copied().unwrap_or(false);
-    let description = if keyboard_off {
-        format!("{device} · {}", shell.t("клавіатура телефону зараз недоступна", "the phone's keyboard is unavailable"))
-    } else {
-        device
-    };
-    widget::Group::new(paint)
-        .title(shell.t("Керувати телефоном", "Control the phone"))
-        .description(description)
-        .push(column![pad, keys, typing, share, settings].spacing(10))
+            shell.t("Запускати під час входу", "Start at login"),
+            Some(
+                shell.t(
+                    "Телефон підключається, навіть коли вікно закрите",
+                    "Phones connect even with the window closed",
+                ),
+            ),
+            panels.autostart.unwrap_or(false),
+            Some(|_| Message::Panel(PanelMessage::ToggleAutostart)),
+        ))
         .into()
 }
 
 /// The phone's text messages: conversations, or one thread with a reply box.
-fn messages_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
+#[must_use]
+pub fn messages_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
     let paint = shell.paint();
-    let mut group = widget::Group::new(paint).title(shell.t("Повідомлення", "Messages"));
-    let Some(inbox) = panels.inbox() else { return group.into() };
+    let group = widget::Group::new(paint);
+    let Some(inbox) = panels.inbox().filter(|inbox| !inbox.threads.is_empty()) else {
+        let note = if panels.device.is_some() {
+            widget::empty_note(
+                paint,
+                Icon::Bell,
+                shell.t("Розмов поки немає", "No conversations yet"),
+                shell
+                    .t("SMS-розмови з телефону з’являться тут.", "Text conversations from the phone will appear here."),
+            )
+        } else {
+            widget::empty_note(
+                paint,
+                Icon::Phone,
+                shell.t("Телефон не в мережі", "The phone is offline"),
+                shell.t("Повідомлення видно, коли телефон підключено.", "Messages show while the phone is connected."),
+            )
+        };
+        return group.push(note).into();
+    };
     let names = &panels.names;
     let who = |message: &crate::plugins::sms::Message| {
         let number = message.addresses.join(", ");
@@ -727,16 +853,24 @@ fn messages_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<
         && let Some(messages) = inbox.threads.get(&thread)
     {
         let title = messages.last().map(&who).unwrap_or_default();
-        group = group.suffix(widget::compact_button(
-            paint,
-            shell.t("До розмов", "All conversations"),
-            Tone::Neutral,
-            Some(Message::Panel(PanelMessage::CloseThread)),
-        ));
-        group = group.push(widget::ListRow::new(paint, title).strong());
+        let mut bubbles = column![].spacing(6);
         for message in messages.iter().rev().take(15).rev() {
-            let label = if message.incoming() { "←" } else { "→" };
-            group = group.push(widget::ListRow::new(paint, format!("{label} {}", message.body)));
+            let incoming = message.incoming();
+            let (fill, ink, edge) = if incoming {
+                (paint.card_bg(), paint.fg_1(), paint.line())
+            } else {
+                (paint.acc_bg(), paint.acc_fg(), paint.acc_bg())
+            };
+            let bubble = container(text(message.body.as_str(), TextStyle::BODY).color(ink))
+                .padding(Padding::from([8.0, 12.0]))
+                .max_width(420.0)
+                .style(move |_| glide_sdk::iced::widget::container::Style {
+                    background: Some(fill.into()),
+                    border: glide_sdk::iced::Border { color: edge, width: 1.0, radius: 12.0.into() },
+                    ..Default::default()
+                });
+            let space = Space::new().width(Fill);
+            bubbles = bubbles.push(if incoming { row![bubble, space] } else { row![space, bubble] });
         }
         let reply = row![
             widget::text_field(paint, shell.t("Відповідь", "Reply"), &panels.sms_draft, |v| {
@@ -746,21 +880,48 @@ fn messages_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<
                 paint,
                 shell.t("Надіслати", "Send"),
                 Tone::Tonal,
-                Some(Message::Panel(PanelMessage::SendSms))
+                (!panels.sms_draft.trim().is_empty()).then_some(Message::Panel(PanelMessage::SendSms))
             ),
         ]
-        .spacing(8);
-        return group.push(reply).into();
-    }
-    for (thread, last) in inbox.conversations().into_iter().take(20) {
-        group = group.push(widget::ListRow::new(paint, who(last)).subtitle(last.body.as_str()).suffix(
-            widget::compact_button(
+        .spacing(8)
+        .align_y(Alignment::Center);
+        return group
+            .title(title)
+            .suffix(widget::compact_button(
                 paint,
-                shell.t("Відкрити", "Open"),
+                shell.t("До розмов", "All conversations"),
                 Tone::Neutral,
-                Some(Message::Panel(PanelMessage::OpenThread(thread))),
-            ),
-        ));
+                Some(Message::Panel(PanelMessage::CloseThread)),
+            ))
+            .push(padded(bubbles))
+            .push(padded(reply))
+            .into();
+    }
+    let mut group = group.title(shell.t("Розмови", "Conversations"));
+    for (thread, last) in inbox.conversations().into_iter().take(20) {
+        let name = who(last);
+        let mut row = widget::ListRow::new(paint, name.clone())
+            .prefix(widget::letter_tile(paint, &name, 28.0))
+            .subtitle(last.body.as_str())
+            .on_press(Message::Panel(PanelMessage::OpenThread(thread)));
+        let unread = inbox.unread(thread);
+        if unread > 0 {
+            row = row.suffix(widget::count_badge(paint, u32::try_from(unread).unwrap_or(u32::MAX)));
+        }
+        group = group.push(row);
     }
     group.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typing_diff;
+
+    #[test]
+    fn typing_sends_only_what_changed_at_the_end() {
+        assert_eq!(typing_diff("Прив", "Привіт"), (0, "іт".into()));
+        assert_eq!(typing_diff("Привіт", "При"), (3, String::new()));
+        assert_eq!(typing_diff("abc", "abX"), (1, "X".into()));
+        assert_eq!(typing_diff("", ""), (0, String::new()));
+    }
 }

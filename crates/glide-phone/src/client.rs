@@ -8,6 +8,9 @@ pub trait PhoneDaemon {
     fn accept_pair(&self, device_id: &str) -> zbus::Result<bool>;
     fn reject_pair(&self, device_id: &str) -> zbus::Result<bool>;
     fn dismiss_notification(&self, device_id: &str, notif_id: &str) -> zbus::Result<bool>;
+    fn mute_call(&self, device_id: &str) -> zbus::Result<bool>;
+    fn device_name(&self) -> zbus::Result<String>;
+    fn reply_notification(&self, device_id: &str, notification_id: &str, text: &str) -> zbus::Result<bool>;
     fn set_clipboard(&self, device_id: &str, content: &str) -> zbus::Result<bool>;
     fn clipboard_text(&self) -> zbus::Result<String>;
     fn share_text(&self, device_id: &str, text: &str) -> zbus::Result<bool>;

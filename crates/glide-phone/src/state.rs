@@ -16,6 +16,7 @@ use crate::plugins::notifications::{
 };
 use crate::plugins::presenter::{PresenterEvent, handle_presenter_packet};
 use crate::plugins::share::{create_share_text_packet, create_share_url_packet, handle_share_packet};
+use crate::plugins::telephony::Call;
 use crate::protocol::identity::DeviceType;
 use crate::protocol::packet::{
     NetworkPacket, PACKET_TYPE_BATTERY, PACKET_TYPE_CLIPBOARD, PACKET_TYPE_FINDMYPHONE_REQUEST,
@@ -69,6 +70,23 @@ pub struct PhoneDeviceState {
     pub keyboard_off: bool,
 }
 
+/// What the window shows beyond the protocol state, by device.
+#[derive(Default)]
+struct Activity {
+    /// A call ringing or running on the phone.
+    calls: HashMap<String, crate::plugins::telephony::Call>,
+    /// The last clipboard sync: (from the phone, seconds since the epoch).
+    clipboard: HashMap<String, (bool, u64)>,
+    /// When the last screenshot went to the phone (seconds since the epoch).
+    screenshots: HashMap<String, u64>,
+    /// Whether the phone runs Glide Phone (its identity says so) rather than KDE Connect.
+    glide: HashMap<String, bool>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// Glide-only things the user turns on for the phones.
 #[derive(Default)]
 struct LocalSettings {
@@ -108,6 +126,7 @@ pub struct PhoneManager {
     outdated_glide_peers: HashSet<String>,
     explicit_pairings: HashMap<String, (bool, bool, Instant)>,
     clipboard: Option<(String, i64)>,
+    activity: Activity,
     presenter_events: VecDeque<(String, PresenterEvent)>,
     pub commands: crate::plugins::runcommand::Commands,
     /// The virtual mouse/keyboard the phones drive (created on first use). Only the daemon
@@ -137,6 +156,8 @@ pub struct PhoneManager {
     pub phone_actions: HashMap<String, Vec<crate::plugins::runcommand::PhoneAction>>,
     /// Phones that run actions for this computer (their identity accepts runcommand.request).
     action_receivers: std::collections::HashSet<String>,
+    /// Phones that share clipboard images (their identity accepts glide.clipboard.image).
+    image_clipboard_peers: std::collections::HashSet<String>,
     /// Set when a phone asked to set commands up here; the window opens that section.
     pub commands_setup_requested: bool,
     pub notify: Arc<Notify>,
@@ -201,6 +222,7 @@ impl PhoneManager {
             outdated_glide_peers: HashSet::new(),
             explicit_pairings: HashMap::new(),
             clipboard: None,
+            activity: Activity::default(),
             presenter_events: VecDeque::new(),
             commands: crate::plugins::runcommand::Commands::load(commands_path),
             commands_setup_requested: false,
@@ -209,6 +231,7 @@ impl PhoneManager {
             volume_receivers: std::collections::HashSet::new(),
             phone_actions: HashMap::new(),
             action_receivers: std::collections::HashSet::new(),
+            image_clipboard_peers: std::collections::HashSet::new(),
             local: LocalSettings {
                 files_allowed: files_allowed_path
                     .as_ref()
@@ -424,14 +447,32 @@ impl PhoneManager {
     }
 
     /// A screenshot was taken here: send it to every connected phone, if the user wants that.
-    pub fn screenshot_taken(&self, path: &std::path::Path) {
+    pub fn screenshot_taken(&mut self, path: &std::path::Path) {
         if !self.local.send_screenshots {
             return;
         }
         let phones: Vec<String> = self.senders.keys().filter(|id| self.is_paired(id)).cloned().collect();
         for id in phones {
-            let _ = self.share_files(&id, vec![path.to_path_buf()]);
+            if self.share_files(&id, vec![path.to_path_buf()]).is_ok() {
+                self.activity.screenshots.insert(id, now_secs());
+            }
         }
+        self.notify.notify_waiters();
+    }
+
+    /// Remembers whether a phone runs Glide Phone (its identity carries the Glide marker).
+    pub fn remember_app(&mut self, device_id: &str, glide: bool) {
+        self.activity.glide.insert(device_id.to_string(), glide);
+    }
+
+    /// Asks the phone to silence its ringing call; false if it is not reachable.
+    #[must_use]
+    pub fn mute_call(&self, device_id: &str) -> bool {
+        if self.reachable(device_id).is_err() {
+            return false;
+        }
+        self.send_to_device(device_id, crate::plugins::telephony::mute_packet());
+        true
     }
 
     /// Whether paired phones may browse this computer's home folder.
@@ -477,6 +518,46 @@ impl PhoneManager {
         } else {
             self.action_receivers.remove(device_id);
         }
+    }
+
+    /// Remembers whether a phone shares clipboard images (its identity says so).
+    pub fn remember_image_clipboard_peer(&mut self, device_id: &str, accepts: bool) {
+        if accepts {
+            self.image_clipboard_peers.insert(device_id.to_string());
+        } else {
+            self.image_clipboard_peers.remove(device_id);
+        }
+    }
+
+    #[must_use]
+    pub fn takes_clipboard_images(&self, device_id: &str) -> bool {
+        self.is_paired(device_id) && self.image_clipboard_peers.contains(device_id)
+    }
+
+    /// This computer's clipboard now holds an image: send it to the phones that take them.
+    pub fn local_clipboard_image(&mut self, mime: &'static str, bytes: Vec<u8>) {
+        if !crate::plugins::clipboard::remember_image(&bytes) {
+            return; // what we just applied from the phone, or the same image again
+        }
+        self.clipboard = None; // the text is gone from the clipboard, so copying it again is new
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let bytes: Arc<[u8]> = bytes.into();
+        for (id, sender) in self.senders.iter().filter(|(id, _)| self.takes_clipboard_images(id)) {
+            let fingerprint = self.devices.get(id).and_then(|d| d.peer_fingerprint.clone());
+            crate::plugins::clipboard::send_image(
+                sender.clone(),
+                self.cert.clone(),
+                fingerprint,
+                mime,
+                timestamp,
+                bytes.clone(),
+            );
+        }
+        let sent: Vec<String> = self.senders.keys().filter(|id| self.takes_clipboard_images(id)).cloned().collect();
+        for id in sent {
+            self.activity.clipboard.insert(id, (false, now_secs()));
+        }
+        self.notify.notify_waiters();
     }
 
     /// Runs one of the phone's actions (lock, torch, ...).
@@ -682,6 +763,8 @@ impl PhoneManager {
             crate::plugins::mousepad::keyboard_state_packet(self.remote_input),
             crate::plugins::contacts::request_uids_packet(),
             crate::plugins::wol::packet(&crate::plugins::wol::local_macs()),
+            // The phone pushes new text messages only once it was asked for them.
+            crate::plugins::sms::request_conversations_packet(),
         ];
         // Only paired phones are greeted, so the battery never reaches a stranger.
         packets.extend(crate::plugins::battery::local_battery_packet());
@@ -704,6 +787,7 @@ impl PhoneManager {
         for (id, sender) in &self.senders {
             if self.is_paired(id) {
                 let _ = sender.send(packet.clone());
+                self.activity.clipboard.insert(id.clone(), (false, now_secs()));
             }
         }
         self.notify.notify_waiters();
@@ -882,6 +966,11 @@ impl PhoneManager {
             tokio::spawn(async move { crate::plugins::sftp::unmount(&id).await });
         }
         self.presenter_events.retain(|(id, _)| id != device_id);
+        self.activity.calls.remove(device_id);
+        if let Some(paired) = self.config.paired_devices.get_mut(device_id) {
+            paired.last_seen = Some(now_secs());
+            self.config.save_if_configured();
+        }
         if let Some(dev) = self.devices.get_mut(device_id) {
             dev.connected = false;
             dev.signals.clear();
@@ -1019,7 +1108,7 @@ impl PhoneManager {
             };
             device.pair_state = PairState::Paired;
             tracing::info!(%device_id, "peer accepted pairing");
-            let paired = PairedDevice { id: device_id.to_string(), name: device_name, fingerprint };
+            let paired = PairedDevice { id: device_id.to_string(), name: device_name, fingerprint, last_seen: None };
             self.config.paired_devices.insert(device_id.to_string(), paired);
             self.config.save_if_configured();
             self.send_to_device(device_id, create_request_packet());
@@ -1112,7 +1201,7 @@ impl PhoneManager {
             device.peer_fingerprint.clone().filter(|fp| !fp.is_empty()).ok_or("missing peer certificate")?;
         self.config.paired_devices.insert(
             device_id.to_string(),
-            PairedDevice { id: device_id.to_string(), name: device.name.clone(), fingerprint },
+            PairedDevice { id: device_id.to_string(), name: device.name.clone(), fingerprint, last_seen: None },
         );
         if let Some(path) = &self.config.config_path
             && let Err(err) = self.config.save(path)
@@ -1195,9 +1284,13 @@ impl PhoneManager {
     }
 
     fn handle_sms(&mut self, device_id: &str, packet: &NetworkPacket) {
-        // New messages already reach this computer as the SMS app's notification (with its
-        // reply action), so they are only stored here, not announced a second time.
-        self.sms.entry(device_id.to_string()).or_default().merge(&packet.body);
+        let inbox = self.sms.entry(device_id.to_string()).or_default();
+        let fresh = inbox.merge(&packet.body);
+        inbox.synced = true; // the first packet (the conversation list) is never announced
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        for message in fresh {
+            crate::plugins::sms::announce(device_id, message, now);
+        }
         self.notify.notify_waiters();
     }
 
@@ -1234,7 +1327,7 @@ impl PhoneManager {
         Ok(())
     }
 
-    fn handle_call(&self, device_id: &str, device_name: &str, packet: &NetworkPacket) {
+    fn handle_call(&mut self, device_id: &str, device_name: &str, packet: &NetworkPacket) {
         // Name the caller from the synced address book when the phone sent only a number.
         let mut body = packet.body.clone();
         if body.get("contactName").and_then(serde_json::Value::as_str).is_none_or(str::is_empty)
@@ -1246,6 +1339,16 @@ impl PhoneManager {
         {
             map.insert("contactName".into(), serde_json::json!(name));
         }
+        match crate::plugins::telephony::parse(&body) {
+            Some(call @ (Call::Ringing { .. } | Call::Talking { .. })) => {
+                self.activity.calls.insert(device_id.to_string(), call);
+            }
+            Some(_) => {
+                self.activity.calls.remove(device_id);
+            }
+            None => {}
+        }
+        self.notify.notify_waiters();
         crate::plugins::telephony::handle(device_id, device_name, &body, self.senders.get(device_id).cloned());
     }
 
@@ -1440,8 +1543,22 @@ impl PhoneManager {
                             crate::plugins::clipboard::apply(&clipboard.content);
                         }
                         self.clipboard = Some((clipboard.content, timestamp));
+                        self.activity.clipboard.insert(device_id.to_string(), (true, now_secs()));
                         self.notify.notify_waiters();
                     }
+                }
+                true
+            }
+            crate::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE => {
+                if self.takes_clipboard_images(device_id)
+                    && let Some(bytes) = payload
+                    && let Ok(mime) = crate::plugins::clipboard::handle_image_packet(packet, bytes)
+                    && crate::plugins::clipboard::remember_image(bytes)
+                {
+                    self.clipboard = None;
+                    crate::plugins::clipboard::apply_image(mime, bytes.to_vec());
+                    self.activity.clipboard.insert(device_id.to_string(), (true, now_secs()));
+                    self.notify.notify_waiters();
                 }
                 true
             }
@@ -1573,7 +1690,7 @@ impl PhoneManager {
             let dev_name = device.name.clone();
             self.config.paired_devices.insert(
                 device_id.to_string(),
-                PairedDevice { id: device_id.to_string(), name: dev_name, fingerprint: resolved_fp },
+                PairedDevice { id: device_id.to_string(), name: dev_name, fingerprint: resolved_fp, last_seen: None },
             );
             self.config.save_if_configured();
             PairBody::accept()
@@ -1683,6 +1800,17 @@ impl PhoneManager {
                     connected: s.connected,
                     signals: s.signals.clone(),
                     keyboard_off: s.keyboard_off,
+                    call: self.activity.calls.get(&s.id).cloned(),
+                    address: self.last_addresses.get(&s.id).map(ToString::to_string),
+                    glide: self.activity.glide.get(&s.id).copied(),
+                    last_seen: self.config.paired_devices.get(&s.id).and_then(|paired| paired.last_seen),
+                    pairing_left: self
+                        .explicit_pairings
+                        .get(&s.id)
+                        .filter(|_| matches!(s.pair_state, PairState::RequestedByPeer | PairState::RequestedByLocal))
+                        .map(|(_, _, started)| PAIRING_TIMEOUT.saturating_sub(started.elapsed()).as_secs()),
+                    clipboard_sync: self.activity.clipboard.get(&s.id).copied(),
+                    screenshot_sent: self.activity.screenshots.get(&s.id).copied(),
                 }
             })
             .collect();
@@ -1745,6 +1873,22 @@ impl PhoneManager {
             self.send_to_device(device_id, packet.clone());
         }
         packet
+    }
+
+    /// Replies to one of the phone's notifications by its id; false when it takes no reply,
+    /// the text is empty, or the phone is not paired and connected.
+    #[must_use]
+    pub fn reply_to_notification(&self, device_id: &str, notification_id: &str, text: &str) -> bool {
+        let reply_id = self
+            .devices
+            .get(device_id)
+            .and_then(|device| device.notifications.get(notification_id))
+            .and_then(|notification| notification.request_reply_id.clone());
+        let Some(reply_id) = reply_id.filter(|_| !text.trim().is_empty() && self.reachable(device_id).is_ok()) else {
+            return false;
+        };
+        let _ = self.reply_notification(device_id, &reply_id, text);
+        true
     }
 
     #[must_use]

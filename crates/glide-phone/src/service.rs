@@ -140,6 +140,7 @@ impl PhoneService {
                 "kdeconnect.shareinputdevices".to_string(),
                 "kdeconnect.systemvolume".to_string(),
                 "glide.files.request".to_string(),
+                crate::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE.to_string(),
                 "kdeconnect.runcommand".to_string(),
             ],
             outgoing_capabilities: vec![
@@ -172,6 +173,7 @@ impl PhoneService {
                 "kdeconnect.shareinputdevices.request".to_string(),
                 "kdeconnect.systemvolume.request".to_string(),
                 "glide.files".to_string(),
+                crate::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE.to_string(),
                 "kdeconnect.runcommand.request".to_string(),
             ],
         }
@@ -185,6 +187,8 @@ impl PhoneService {
             (mgr.config.device_id.clone(), mgr.config.device_name.clone())
         };
         let identity = self.local_identity(device_id.clone(), device_name);
+        // Withdrawn when discovery stops (this function returns).
+        let _mdns = crate::discovery::mdns::announce(&identity, self.tcp_port);
 
         let socket_send = udp_socket.clone();
         let id_clone = identity.clone();
@@ -350,6 +354,7 @@ impl PhoneService {
         mgr.set_peer_certificate(&identity.device_id, certificate);
         mgr.set_explicit_pairing(&identity.device_id, identity.glide_protocol.is_some_and(|version| version >= 2));
         mgr.set_outdated_glide_peer(&identity.device_id, identity.glide_protocol == Some(1));
+        mgr.remember_app(&identity.device_id, identity.glide_protocol.is_some());
         let takes_cursor =
             identity.incoming_capabilities.iter().any(|c| c == crate::edge::PACKET_TYPE_SHAREINPUTDEVICES_REQUEST);
         mgr.remember_input_receiver(&identity.device_id, takes_cursor);
@@ -363,6 +368,9 @@ impl PhoneService {
             .iter()
             .any(|c| c == crate::plugins::runcommand::PACKET_TYPE_RUNCOMMAND_REQUEST);
         mgr.remember_action_receiver(&identity.device_id, runs_actions);
+        let shares_images =
+            identity.incoming_capabilities.iter().any(|c| c == crate::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE);
+        mgr.remember_image_clipboard_peer(&identity.device_id, shares_images);
         mgr.send_pending_pair_request(&identity.device_id);
         let device = mgr.devices.get(&identity.device_id)?;
         Some((device.pair_state == PairState::Paired, device.name.clone()))
@@ -506,6 +514,15 @@ impl PhoneService {
             // Album art of a phone player (transferringAlbumArt).
             crate::plugins::remote_media::PACKET_TYPE_MPRIS => {
                 let (mut stream, size) = self.open_payload(peer_addr, peer_id, packet, 8 * 1024 * 1024).await?;
+                read_payload(&mut stream, size).await
+            }
+            // Glide only, and only from a phone that shares clipboard images.
+            crate::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE => {
+                if !self.manager.lock().await.takes_clipboard_images(peer_id) {
+                    return None;
+                }
+                let limit = crate::plugins::clipboard::MAX_IMAGE_BYTES as u64;
+                let (mut stream, size) = self.open_payload(peer_addr, peer_id, packet, limit).await?;
                 read_payload(&mut stream, size).await
             }
             PACKET_TYPE_SHARE_REQUEST => {

@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !is_daemon && is_daemon_running() {
         tracing::info!("connecting to running glide-phone daemon via D-Bus");
         let settings = glide_sdk::Settings::new("glide-phone")
-            .size(720.0, 640.0)
+            .size(960.0, 680.0)
             .min_size(520.0, 440.0)
             .single_instance("org.glide.PhoneGui")
             .chrome(glide_sdk::Chrome::Server);
@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let settings = glide_sdk::Settings::new("glide-phone")
-        .size(720.0, 640.0)
+        .size(960.0, 680.0)
         .min_size(520.0, 440.0)
         .single_instance("org.glide.PhoneGui")
         .chrome(glide_sdk::Chrome::Server);
@@ -139,6 +139,8 @@ fn start_watchers(rt: &tokio::runtime::Runtime, manager: &Arc<tokio::sync::Mutex
     let manager = manager.clone();
     let _guard = rt.enter();
     rt.spawn(glide_phone::plugins::remote_media::run_exports(manager.clone(), None));
+    // Replies, buttons and closing on the popups of phone notifications go back to the phone.
+    rt.spawn(glide_phone::plugins::notifications::watch_popups(manager.clone()));
     let notification_manager = manager.clone();
     rt.spawn(glide_phone::plugins::send_notifications::watch(move |notification| {
         let manager = notification_manager.clone();
@@ -181,8 +183,17 @@ fn start_watchers(rt: &tokio::runtime::Runtime, manager: &Arc<tokio::sync::Mutex
             .await;
         }
     });
-    glide_phone::plugins::clipboard::watch(move |text| {
+    glide_phone::plugins::clipboard::watch(move |clip| {
         let manager = manager.clone();
-        tokio::spawn(async move { manager.lock().await.local_clipboard_changed(text) });
+        tokio::spawn(async move {
+            match clip {
+                glide_phone::plugins::clipboard::LocalClip::Text(text) => {
+                    manager.lock().await.local_clipboard_changed(text);
+                }
+                glide_phone::plugins::clipboard::LocalClip::Image(mime, bytes) => {
+                    manager.lock().await.local_clipboard_image(mime, bytes);
+                }
+            }
+        });
     });
 }

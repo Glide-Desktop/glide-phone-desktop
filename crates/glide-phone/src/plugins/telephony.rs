@@ -15,7 +15,7 @@ use crate::state::PacketSender;
 pub const PACKET_TYPE_TELEPHONY: &str = "kdeconnect.telephony";
 pub const PACKET_TYPE_TELEPHONY_REQUEST_MUTE: &str = "kdeconnect.telephony.request_mute";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Call {
     Ringing { caller: String },
     Talking { caller: String },

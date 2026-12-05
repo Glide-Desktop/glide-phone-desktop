@@ -531,6 +531,9 @@ pub struct NotificationPayload {
     pub actions: Vec<String>,
     #[serde(rename = "payloadHash", default)]
     pub payload_hash: Option<String>,
+    /// When the phone posted it, in milliseconds (a string from KDE Connect and Glide Phone).
+    #[serde(default)]
+    pub time: Option<serde_json::Value>,
 }
 
 impl NotificationPayload {
@@ -555,6 +558,71 @@ pub struct ActiveNotification {
     pub has_avatar: bool,
     #[serde(default)]
     pub notified_desktop: bool,
+    /// When the phone posted it (milliseconds since the epoch), else when it arrived here.
+    #[serde(default)]
+    pub time: i64,
+}
+
+/// The posting time the phone sent (milliseconds since the epoch), if it is a usable one.
+#[must_use]
+pub fn posted_at(time: Option<&serde_json::Value>) -> Option<i64> {
+    let millis = match time? {
+        serde_json::Value::String(text) => text.trim().parse().ok()?,
+        value => value.as_i64()?,
+    };
+    (millis > 0).then_some(millis)
+}
+
+/// A one-time code (4 to 8 digits, maybe split by a space or dash) in a message that says it
+/// is one: "code", "код", "OTP", "пароль"… Returns the digits to copy.
+#[must_use]
+pub fn one_time_code(text: &str) -> Option<String> {
+    const WORDS: [&str; 12] = [
+        "code",
+        "код",
+        "otp",
+        "password",
+        "пароль",
+        "pin",
+        "verif",
+        "підтвердж",
+        "2fa",
+        "one-time",
+        "одноразов",
+        "passcode",
+    ];
+    let lower = text.to_lowercase();
+    if !WORDS.iter().any(|word| lower.contains(word)) {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() || (at > 0 && chars[at - 1].is_alphanumeric()) {
+            at += 1;
+            continue;
+        }
+        let mut digits = String::new();
+        let mut end = at;
+        while end < chars.len() {
+            if chars[end].is_ascii_digit() {
+                digits.push(chars[end]);
+            } else if !(matches!(chars[end], ' ' | '-')
+                && chars.get(end + 1).is_some_and(char::is_ascii_digit)
+                && end > 0
+                && chars[end - 1].is_ascii_digit())
+            {
+                break;
+            }
+            end += 1;
+        }
+        let glued = chars.get(end).is_some_and(|c| c.is_alphanumeric());
+        if (4..=8).contains(&digits.len()) && !glued {
+            return Some(digits);
+        }
+        at = end.max(at + 1);
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,6 +1017,11 @@ pub fn handle_notification_packet_with_payload<S: BuildHasher, H: BuildHasher>(
         icon_path,
         has_avatar,
         notified_desktop: prev_notified,
+        time: posted_at(payload.time.as_ref()).or_else(|| prev.map(|existing| existing.time)).unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        }),
     };
 
     if already_seen {
@@ -966,9 +1039,145 @@ pub fn handle_notification_packet_with_payload<S: BuildHasher, H: BuildHasher>(
     Ok(Some(NotificationEvent::Added(active)))
 }
 
+/// What the user did on the desktop popup of a phone notification, for the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupReaction {
+    Reply { reply_id: String, text: String },
+    Action { key: String, action: String },
+    Dismiss { id: String },
+}
+
+#[must_use]
+pub fn popup_reaction(
+    event: &glide_sdk::system::NotificationEvent, active: &ActiveNotification,
+) -> Option<PopupReaction> {
+    use glide_sdk::system::{Closed, NotificationEvent as Event};
+    match event {
+        Event::Replied { text, .. } if !text.trim().is_empty() => {
+            Some(PopupReaction::Reply { reply_id: active.request_reply_id.clone()?, text: text.clone() })
+        }
+        // Only the phone's own buttons; "default" (a click on the body) has nothing to do there.
+        Event::Action { key, .. } if active.actions.contains(key) => {
+            Some(PopupReaction::Action { key: active.id.clone(), action: key.clone() })
+        }
+        Event::Closed { reason: Closed::Dismissed, .. } => Some(PopupReaction::Dismiss { id: active.id.clone() }),
+        _ => None,
+    }
+}
+
+fn shown_seq(desktop_id: u32) -> Option<u64> {
+    let guard = DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_ref()?.iter().find(|(_, id)| **id == desktop_id).map(|(seq, _)| *seq)
+}
+
+/// Follows the desktop popups of phone notifications (and of new text messages): a reply,
+/// an action button or the user closing one goes back to the phone.
+pub async fn watch_popups(manager: std::sync::Arc<tokio::sync::Mutex<crate::state::PhoneManager>>) {
+    use futures_util::StreamExt as _;
+    use glide_sdk::system::NotificationEvent as Event;
+    let mut events = glide_sdk::system::notification_events();
+    // Popups answered with a reply or a button: the server closes them right after, which
+    // must not dismiss the notification on the phone too.
+    let mut answered = std::collections::HashSet::new();
+    while let Some(event) = events.next().await {
+        let (Event::Action { id, .. } | Event::Replied { id, .. } | Event::Closed { id, .. }) = &event;
+        let id = *id;
+        if let Event::Replied { text, .. } = &event
+            && let Some((device, addresses)) = crate::plugins::sms::reply_target(id)
+        {
+            if let Err(err) = manager.lock().await.send_sms(&device, &addresses, text) {
+                tracing::warn!(%err, "the text message reply was not sent");
+            }
+            continue;
+        }
+        let Some(seq) = shown_seq(id) else { continue };
+        let mut mgr = manager.lock().await;
+        let found = mgr.devices.iter().find_map(|(device, state)| {
+            let active = state.notifications.values().find(|n| n.seq == seq)?;
+            Some((device.clone(), popup_reaction(&event, active)?))
+        });
+        let Some((device, reaction)) = found else { continue };
+        match reaction {
+            PopupReaction::Reply { reply_id, text } => {
+                answered.insert(id);
+                let _ = mgr.reply_notification(&device, &reply_id, &text);
+            }
+            PopupReaction::Action { key, action } => {
+                answered.insert(id);
+                let _ = mgr.trigger_notification_action(&device, &key, &action);
+            }
+            PopupReaction::Dismiss { id: notification } => {
+                take_desktop_notify_id(seq);
+                if !answered.remove(&id) {
+                    mgr.dismiss_notification(&device, &notification);
+                }
+            }
+        }
+        if answered.len() > 256 {
+            answered.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_time_codes_are_found_only_in_messages_about_codes() {
+        assert_eq!(one_time_code("Ваш код: 482 915. Нікому не повідомляйте."), Some("482915".into()));
+        assert_eq!(one_time_code("Your verification code is 1234"), Some("1234".into()));
+        assert_eq!(one_time_code("G-583921 is your Google verification code"), Some("583921".into()));
+        assert_eq!(one_time_code("OTP 12-34-56 for login"), Some("123456".into()));
+        assert_eq!(one_time_code("Посилка прибула у відділення №12"), None);
+        assert_eq!(one_time_code("Code word: banana"), None);
+        assert_eq!(one_time_code("Order 123456789 code"), None, "too long for a code");
+        assert_eq!(one_time_code("pin for card x4821"), None, "digits glued to letters");
+    }
+
+    #[test]
+    fn the_posting_time_comes_as_a_string_or_a_number() {
+        assert_eq!(posted_at(Some(&serde_json::json!("1733400000000"))), Some(1_733_400_000_000));
+        assert_eq!(posted_at(Some(&serde_json::json!(1_733_400_000_000_i64))), Some(1_733_400_000_000));
+        assert_eq!(posted_at(Some(&serde_json::json!("0"))), None);
+        assert_eq!(posted_at(None), None);
+    }
+
+    #[test]
+    fn popup_answers_reach_the_phone_notification_they_belong_to() {
+        use glide_sdk::system::{Closed, NotificationEvent as Event};
+        let mut active = ActiveNotification {
+            id: "0|org.telegram|1|null|10".into(),
+            app_name: "Telegram".into(),
+            title: "Оля".into(),
+            body: "привіт".into(),
+            request_reply_id: Some("reply-1".into()),
+            actions: vec!["Mark as read".into()],
+            seq: 3,
+            icon_path: None,
+            has_avatar: false,
+            notified_desktop: true,
+            time: 0,
+        };
+        assert_eq!(
+            popup_reaction(&Event::Replied { id: 9, text: "ок".into() }, &active),
+            Some(PopupReaction::Reply { reply_id: "reply-1".into(), text: "ок".into() })
+        );
+        assert_eq!(popup_reaction(&Event::Replied { id: 9, text: "  ".into() }, &active), None);
+        assert_eq!(
+            popup_reaction(&Event::Action { id: 9, key: "Mark as read".into() }, &active),
+            Some(PopupReaction::Action { key: active.id.clone(), action: "Mark as read".into() })
+        );
+        assert_eq!(popup_reaction(&Event::Action { id: 9, key: "default".into() }, &active), None);
+        assert_eq!(
+            popup_reaction(&Event::Closed { id: 9, reason: Closed::Dismissed }, &active),
+            Some(PopupReaction::Dismiss { id: active.id.clone() })
+        );
+        assert_eq!(popup_reaction(&Event::Closed { id: 9, reason: Closed::Expired }, &active), None);
+        assert_eq!(popup_reaction(&Event::Closed { id: 9, reason: Closed::Withdrawn }, &active), None);
+        active.request_reply_id = None;
+        assert_eq!(popup_reaction(&Event::Replied { id: 9, text: "ок".into() }, &active), None);
+    }
 
     #[test]
     fn an_app_name_from_the_phone_is_never_taken_as_a_path() {

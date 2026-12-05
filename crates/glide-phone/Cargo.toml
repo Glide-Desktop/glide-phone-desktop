@@ -34,6 +34,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon = "0.9"
 x509-parser = "0.18"
+mdns-sd = { version = "0.22", default-features = false }
 
 [dev-dependencies]
 glide-app = { workspace = true, features = ["test-bus"] }

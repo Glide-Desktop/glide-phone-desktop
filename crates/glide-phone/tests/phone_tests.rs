@@ -570,8 +570,12 @@ fn a_flood_of_made_up_devices_cannot_grow_the_device_list_without_bound() {
     use glide_phone::config::PairedDevice;
     use glide_phone::state::MAX_KNOWN_DEVICES;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired =
-        PairedDevice { id: "paired_phone".to_string(), name: "Pixel".to_string(), fingerprint: "ab".to_string() };
+    let paired = PairedDevice {
+        id: "paired_phone".to_string(),
+        name: "Pixel".to_string(),
+        fingerprint: "ab".to_string(),
+        last_seen: None,
+    };
     let config = PhoneConfig {
         device_id: "local_1234567890123456789012345678".to_string(),
         device_name: "Laptop".to_string(),
@@ -634,6 +638,7 @@ fn a_phone_saved_as_paired_without_its_certificate_is_not_trusted() {
         id: id.to_string(),
         name: "Pixel".to_string(),
         fingerprint: fingerprint.to_string(),
+        last_seen: None,
     };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired("pinned", "AA"), paired("blank", "")]), cert);
     assert_eq!(manager.devices["pinned"].pair_state, PairState::Paired);
@@ -782,7 +787,8 @@ fn discovery_expiry_keeps_paired_and_connected_devices() {
 fn forgotten_offline_device_without_discovery_is_expired() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local").unwrap();
-    let saved = PairedDevice { id: "old".into(), name: "Old phone".into(), fingerprint: "fingerprint".into() };
+    let saved =
+        PairedDevice { id: "old".into(), name: "Old phone".into(), fingerprint: "fingerprint".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![saved]), cert);
     manager.reject_pair("old").unwrap();
     manager.expire_discovered(std::time::Duration::from_mins(1));
@@ -1440,7 +1446,7 @@ fn the_computers_clipboard_follows_to_paired_phones_and_newer_wins_on_connect() 
     use glide_phone::config::PairedDevice;
     use glide_phone::plugins::clipboard::PACKET_TYPE_CLIPBOARD_CONNECT;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -1464,6 +1470,62 @@ fn the_computers_clipboard_follows_to_paired_phones_and_newer_wins_on_connect() 
     let stale = NetworkPacket::new(PACKET_TYPE_CLIPBOARD_CONNECT, json!({"content": "old", "timestamp": 0}));
     manager.handle_packet("pinned", &stale).expect("handled");
     assert_eq!(manager.clipboard_text().as_deref(), Some("скопійовано"));
+}
+
+#[tokio::test]
+async fn clipboard_images_go_only_to_phones_that_share_them() {
+    use glide_phone::config::PairedDevice;
+    use glide_phone::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE;
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
+    let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
+    let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
+    while sent.try_recv().is_ok() {} // the greeting
+
+    manager.local_clipboard_image("image/png", b"\x89PNG\r\n\x1a\nkde-connect-phone".to_vec());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        std::iter::from_fn(|| sent.try_recv().ok()).all(|p| p.packet_type != PACKET_TYPE_CLIPBOARD_IMAGE),
+        "a phone that never said it takes images gets none"
+    );
+
+    manager.remember_image_clipboard_peer("pinned", true);
+    let image = b"\x89PNG\r\n\x1a\nglide-phone".to_vec();
+    manager.local_clipboard_image("image/png", image.clone());
+    let packet = tokio::time::timeout(std::time::Duration::from_secs(5), sent.recv())
+        .await
+        .expect("sent in time")
+        .expect("a packet");
+    assert_eq!(packet.packet_type, PACKET_TYPE_CLIPBOARD_IMAGE);
+    assert_eq!(packet.body["mime"], "image/png");
+    assert!(packet.body["timestamp"].as_i64().unwrap() > 0);
+    assert_eq!(packet.payload_size, Some(image.len() as i64));
+    assert!(packet.payload_transfer_info.as_ref().and_then(|info| info.get("port")).is_some());
+    manager.local_clipboard_image("image/png", image);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(sent.try_recv().is_err(), "the same image is not sent twice");
+}
+
+#[test]
+fn a_clipboard_image_is_taken_only_from_a_phone_that_shares_them() {
+    use glide_phone::config::PairedDevice;
+    use glide_phone::plugins::clipboard::create_image_packet;
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
+    let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
+    let (sender, _sent) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
+    manager.local_clipboard_changed("текст".to_string());
+
+    let image = b"GIF89a-from-the-phone".to_vec();
+    let packet = create_image_packet("image/gif", 1);
+    manager.handle_packet_with_payload("pinned", &packet, Some(&image)).expect("handled");
+    assert_eq!(manager.clipboard_text().as_deref(), Some("текст"), "ignored: the phone never offered images");
+
+    manager.remember_image_clipboard_peer("pinned", true);
+    manager.handle_packet_with_payload("pinned", &packet, Some(&image)).expect("handled");
+    assert_eq!(manager.clipboard_text(), None, "the image took the clipboard over");
 }
 
 #[allow(clippy::unused_self, clippy::needless_pass_by_value)] // zbus interface signatures
@@ -1631,7 +1693,7 @@ async fn the_phones_players_are_mirrored_and_driven_from_this_computer() {
     use glide_phone::config::PairedDevice;
     use glide_phone::plugins::remote_media::{Exported, PACKET_TYPE_MPRIS_REQUEST};
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender.clone(), Some("AA".to_string()));
@@ -1719,7 +1781,7 @@ async fn this_computers_notifications_are_picked_up_for_the_phone() {
 fn this_computer_drives_the_phone_and_pings_it() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     assert!(manager.control_phone_input("pinned", json!({"dx": 1})).is_err(), "not connected yet");
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
@@ -1738,7 +1800,7 @@ fn this_computer_drives_the_phone_and_pings_it() {
 fn a_paired_phone_is_greeted_by_every_plugin() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -1748,6 +1810,7 @@ fn a_paired_phone_is_greeted_by_every_plugin() {
         "kdeconnect.mousepad.keyboardstate",
         "kdeconnect.contacts.request_all_uids_timestamps",
         "glide.wol",
+        "kdeconnect.sms.request_conversations",
     ] {
         assert!(types.iter().any(|t| t == expected), "{expected} missing from {types:?}");
     }
@@ -1772,7 +1835,7 @@ async fn a_second_daemon_cannot_take_the_bus_name_and_learns_it_at_once() {
 fn a_paired_phone_that_went_away_is_called_back_where_it_was() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, _sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender.clone(), Some("AA".to_string()));
@@ -1788,7 +1851,7 @@ fn the_cursor_goes_over_to_the_phone_at_the_edge_and_comes_back() {
     use glide_phone::config::PairedDevice;
     use glide_phone::edge::{Captured, Edge};
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -1858,8 +1921,8 @@ fn the_top_bar_applet_sees_every_battery_change() {
         Some((chosen.id, chosen.battery.as_ref().map(|b| b.charge), chosen.battery.is_some_and(|b| b.is_charging)))
     }
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let phone = PairedDevice { id: "pixel".into(), name: "Pixel".into(), fingerprint: "AA".into() };
-    let old = PairedDevice { id: "old_phone".into(), name: "Old".into(), fingerprint: "BB".into() };
+    let phone = PairedDevice { id: "pixel".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
+    let old = PairedDevice { id: "old_phone".into(), name: "Old".into(), fingerprint: "BB".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![old, phone]), cert);
     let (sender, _sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pixel".to_string(), sender, Some("AA".to_string()));
@@ -1884,7 +1947,7 @@ async fn files_can_be_shared_over_dbus() {
     use glide_phone::daemon::start_dbus_service_on;
     let Some(bus) = glide_app::test_bus::private_bus() else { return };
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let manager =
         std::sync::Arc::new(tokio::sync::Mutex::new(PhoneManager::new(local_config(&cert, vec![paired]), cert)));
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
@@ -1928,7 +1991,7 @@ async fn files_can_be_shared_over_dbus() {
 fn the_computer_sets_the_phones_own_volumes() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -1959,7 +2022,7 @@ fn the_computer_sets_the_phones_own_volumes() {
 fn the_phone_browses_this_computers_files_only_when_allowed() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -1985,7 +2048,7 @@ fn the_phone_browses_this_computers_files_only_when_allowed() {
 async fn screenshots_taken_here_go_to_the_phone_when_wanted() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -2020,7 +2083,7 @@ async fn screenshots_taken_here_go_to_the_phone_when_wanted() {
 fn the_computer_runs_the_phones_actions() {
     use glide_phone::config::PairedDevice;
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
-    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into() };
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
     let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
@@ -2041,4 +2104,66 @@ fn the_computer_runs_the_phones_actions() {
     manager.run_phone_action("pinned", "torch").expect("run");
     assert_eq!(drain()[0].body, json!({ "key": "torch" }));
     assert!(manager.run_phone_action("pinned", "rm -rf").is_err(), "only actions the phone offered");
+}
+
+/// The window answers a phone notification over D-Bus only when the phone takes a reply to it.
+#[tokio::test]
+async fn the_window_replies_to_a_repliable_notification() {
+    use glide_phone::config::PairedDevice;
+    use glide_phone::daemon::PhoneDaemon;
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
+    let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
+    let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
+    let chat = json!({"id": "chat", "appName": "Telegram", "title": "Olena", "text": "Hi", "requestReplyId": "r-1"});
+    manager.handle_packet("pinned", &NetworkPacket::new(PACKET_TYPE_NOTIFICATION, chat)).expect("chat");
+    let plain = json!({"id": "plain", "appName": "Mail", "title": "News", "text": "Read me"});
+    manager.handle_packet("pinned", &NetworkPacket::new(PACKET_TYPE_NOTIFICATION, plain)).expect("plain");
+    while sent.try_recv().is_ok() {}
+    let daemon = PhoneDaemon::new(std::sync::Arc::new(tokio::sync::Mutex::new(manager)));
+
+    assert!(!daemon.reply_notification("pinned", "plain", "ok").await, "this one takes no reply");
+    assert!(!daemon.reply_notification("pinned", "chat", "  ").await, "an empty reply isn't sent");
+    assert!(!daemon.reply_notification("stranger", "chat", "ok").await);
+    assert!(sent.try_recv().is_err());
+    assert!(daemon.reply_notification("pinned", "chat", "on my way").await);
+    let reply = sent.try_recv().expect("the reply goes to the phone");
+    assert_eq!(reply.body["requestReplyId"], "r-1");
+    assert_eq!(reply.body["message"], "on my way");
+}
+
+/// What the window shows besides the protocol state: the call on the phone (and muting it),
+/// the last clipboard sync, which app the phone runs, and when it was last seen.
+// A plain test: without a runtime the call shows no desktop popup and pauses no real player.
+#[test]
+fn the_window_sees_calls_clipboard_syncs_and_last_seen() {
+    use glide_phone::config::PairedDevice;
+    use glide_phone::plugins::telephony::Call;
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
+    let mut manager = PhoneManager::new(local_config(&cert, vec![paired]), cert);
+    let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let weak = sender.downgrade();
+    manager.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
+    manager.remember_app("pinned", true);
+    let card = |manager: &PhoneManager| manager.sorted_cards().into_iter().find(|c| c.id == "pinned").unwrap();
+
+    let ringing = json!({"event": "ringing", "contactName": "Olena", "phoneNumber": "+380"});
+    manager.handle_packet("pinned", &NetworkPacket::new("kdeconnect.telephony", ringing)).expect("call");
+    assert_eq!(card(&manager).call, Some(Call::Ringing { caller: "Olena".into() }));
+    assert_eq!(card(&manager).glide, Some(true));
+    while sent.try_recv().is_ok() {}
+    assert!(manager.mute_call("pinned"));
+    assert_eq!(sent.try_recv().expect("mute").packet_type, "kdeconnect.telephony.request_mute");
+    let ended = json!({"event": "talking", "isCancel": true});
+    manager.handle_packet("pinned", &NetworkPacket::new("kdeconnect.telephony", ended)).expect("end");
+    assert_eq!(card(&manager).call, None, "the banner goes once the call ends");
+
+    manager.local_clipboard_changed("hello".into());
+    assert_eq!(card(&manager).clipboard_sync.map(|(from_phone, _)| from_phone), Some(false));
+    assert_eq!(card(&manager).last_seen, None);
+    manager.unregister_connection("pinned", &weak);
+    assert!(card(&manager).last_seen.is_some(), "a paired phone that goes away is remembered as last seen");
+    assert!(!manager.mute_call("pinned"), "nothing goes to a phone that is away");
 }

@@ -1,6 +1,6 @@
 //! `kdeconnect.sms.*`: the phone's text messages on this computer (KDE Connect's SMS app):
-//! conversations, a thread's history and sending (new messages arrive as the phone's SMS app
-//! notification, with its reply action).
+//! conversations, a thread's history and sending. A new message usually arrives as the phone's
+//! SMS app notification with its reply action; only when none such shows up do we pop up our own.
 
 use std::collections::BTreeMap;
 
@@ -100,6 +100,12 @@ impl Inbox {
         fresh
     }
 
+    /// Incoming messages of a conversation the phone has not marked read.
+    #[must_use]
+    pub fn unread(&self, thread: i64) -> usize {
+        self.threads.get(&thread).map_or(0, |messages| messages.iter().filter(|m| m.incoming() && !m.read).count())
+    }
+
     /// Conversations newest first: (thread, last message).
     #[must_use]
     pub fn conversations(&self) -> Vec<(i64, &Message)> {
@@ -143,13 +149,116 @@ impl Inbox {
     }
 }
 
+/// Our "new message" popups: desktop id -> (device, recipients), so their reply goes out.
+static POPUPS: std::sync::Mutex<Vec<(u32, String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+/// How long the messaging app's own notification has to reach this computer.
+const MIRROR_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Older messages (a first sync, a phone that was offline) are never announced.
+const ANNOUNCE_WITHIN_MS: i64 = 2 * 60 * 1000;
+
+#[must_use]
+pub fn reply_target(desktop_id: u32) -> Option<(String, Vec<String>)> {
+    let popups = POPUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    popups.iter().find(|(id, ..)| *id == desktop_id).map(|(_, device, addresses)| (device.clone(), addresses.clone()))
+}
+
+/// The phone already shows this message as a mirrored notification with a reply field.
+#[must_use]
+pub fn mirrored_with_reply<'a>(
+    notifications: impl IntoIterator<Item = &'a crate::plugins::notifications::ActiveNotification>, message: &Message,
+) -> bool {
+    let snippet: String = message.body.trim().chars().take(40).collect();
+    !snippet.is_empty()
+        && notifications
+            .into_iter()
+            .any(|n| n.request_reply_id.is_some() && (n.body.contains(&snippet) || n.title.contains(&snippet)))
+}
+
+/// A new incoming message: unless the messaging app's mirrored notification (which can be
+/// replied to) shows up meanwhile, a popup of our own with a reply field.
+pub fn announce(device_id: &str, message: Message, now_ms: i64) {
+    if message.read || now_ms - message.date > ANNOUNCE_WITHIN_MS || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let device = device_id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(MIRROR_GRACE).await;
+        let Some(manager) = crate::ui::global_manager() else { return };
+        if manager
+            .lock()
+            .await
+            .devices
+            .get(&device)
+            .is_none_or(|phone| mirrored_with_reply(phone.notifications.values(), &message))
+        {
+            return;
+        }
+        let names = crate::plugins::contacts::names(&crate::plugins::contacts::book_dir(&device));
+        let sender = message
+            .addresses
+            .iter()
+            .map(|a| names.get(&crate::plugins::contacts::number_key(a)).cloned().unwrap_or_else(|| a.clone()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = crate::i18n::t(crate::i18n::Key::SmsFrom).replace("{sender}", &sender);
+        let popup = glide_sdk::system::Notification::new("glide-phone", summary)
+            .body(&message.body)
+            .icon("mail-message-new-symbolic")
+            .reply(crate::i18n::t(crate::i18n::Key::Reply), crate::i18n::t(crate::i18n::Key::ReplyHint));
+        if let Ok(id) = glide_sdk::system::notify(popup).await
+            && id != 0
+        {
+            let mut popups = POPUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if popups.len() >= 64 {
+                popups.remove(0);
+            }
+            popups.push((id, device, message.addresses));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_message_the_phone_mirrored_with_a_reply_field_gets_no_second_popup() {
+        let message = Message::from_json(&sms(5, 7, 500, 1, "Зустрінемось о сьомій?")).unwrap();
+        let mut mirrored = crate::plugins::notifications::ActiveNotification {
+            id: "0|com.google.android.apps.messaging|1|null|10".into(),
+            app_name: "Messages".into(),
+            title: "Мама".into(),
+            body: "Зустрінемось о сьомій?".into(),
+            request_reply_id: Some("key".into()),
+            actions: Vec::new(),
+            seq: 1,
+            icon_path: None,
+            has_avatar: false,
+            notified_desktop: true,
+            time: 0,
+        };
+        assert!(mirrored_with_reply([&mirrored], &message));
+        assert!(!mirrored_with_reply([], &message), "notifications off: our own popup");
+        mirrored.request_reply_id = None;
+        assert!(!mirrored_with_reply([&mirrored], &message), "mirrored but not repliable: our own popup");
+        mirrored.request_reply_id = Some("key".into());
+        mirrored.body = "Інше повідомлення".into();
+        assert!(!mirrored_with_reply([&mirrored], &message), "another conversation");
+    }
+
     fn sms(uid: i64, thread: i64, date: i64, kind: i64, body: &str) -> Json {
         json!({"_id": uid, "thread_id": thread, "date": date, "type": kind, "read": 0, "body": body,
                "addresses": [{"address": "+380501234567"}], "sub_id": 1, "event": 1})
+    }
+
+    #[test]
+    fn unread_counts_only_incoming_messages_the_phone_has_not_read() {
+        let mut inbox = Inbox::default();
+        let mut read = sms(3, 7, 300, 1, "прочитане");
+        read["read"] = json!(1);
+        inbox.merge(&json!({"messages": [sms(1, 7, 100, 1, "привіт"), sms(2, 7, 200, 2, "моє"), read]}));
+        assert_eq!(inbox.unread(7), 1);
+        assert_eq!(inbox.unread(8), 0);
     }
 
     #[test]

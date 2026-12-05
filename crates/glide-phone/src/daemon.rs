@@ -72,6 +72,21 @@ impl PhoneDaemon {
         mgr.dismiss_notification(device_id, notif_id).is_some()
     }
 
+    /// Answers a phone notification that takes a reply; false if it doesn't or the phone is away.
+    pub async fn reply_notification(&self, device_id: &str, notification_id: &str, text: &str) -> bool {
+        self.manager.lock().await.reply_to_notification(device_id, notification_id, text)
+    }
+
+    /// Asks the phone to silence its ringing call.
+    pub async fn mute_call(&self, device_id: &str) -> bool {
+        self.manager.lock().await.mute_call(device_id)
+    }
+
+    /// This computer's name as the phones see it.
+    pub async fn device_name(&self) -> String {
+        self.manager.lock().await.config.device_name.clone()
+    }
+
     pub async fn clear_notifications(&self, device_id: &str) -> bool {
         let mut mgr = self.manager.lock().await;
         if device_id.is_empty() {

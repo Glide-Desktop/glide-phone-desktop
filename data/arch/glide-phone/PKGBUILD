@@ -45,6 +45,7 @@ package() {
     install -Dm644 data/glide-phone-autostart.desktop "$pkgdir/etc/xdg/autostart/glide-phone.desktop"
     install -Dm644 data/glide-phone.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/glide-phone.svg"
     install -Dm644 data/glide-phone.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.kde.kdeconnect.svg"
+    install -Dm644 data/glide-phone-symbolic.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/glide-phone-symbolic.svg"
     install -d "$pkgdir/usr/share/dbus-1/services"
     sed 's|^Exec=[^ ]*/glide-phone|Exec=/usr/bin/glide-phone|' data/org.glide.Phone.service \
         > "$pkgdir/usr/share/dbus-1/services/org.glide.Phone.service"

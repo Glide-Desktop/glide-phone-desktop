@@ -71,8 +71,14 @@ pub(crate) fn announce_sent(device: &str, count: usize, failed: usize) {
 }
 
 pub(crate) async fn copy_text(text: &str) -> bool {
+    wl_copy(text.as_bytes(), &[]).await
+}
+
+/// Puts `data` on the clipboard with `wl-copy` (`args` such as `--type image/png`).
+pub(crate) async fn wl_copy(data: &[u8], args: &[&str]) -> bool {
     use tokio::io::AsyncWriteExt as _;
     let spawned = tokio::process::Command::new("wl-copy")
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -81,7 +87,7 @@ pub(crate) async fn copy_text(text: &str) -> bool {
         return false;
     };
     let written = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(text.as_bytes()).await.is_ok(),
+        Some(mut stdin) => stdin.write_all(data).await.is_ok(),
         None => false,
     };
     child.wait().await.is_ok_and(|status| status.success()) && written
