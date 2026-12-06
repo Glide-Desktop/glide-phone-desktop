@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/glide-phone"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
@@ -20,12 +20,12 @@ debug = "line-tables-only"
 debug = false
 
 [workspace.dependencies]
-glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
-glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
-glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
-glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
-glide-sdk = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
-glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.1" }
+glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
+glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
+glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
+glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
+glide-sdk = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
+glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
 tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 bitflags = "2.2.1"
