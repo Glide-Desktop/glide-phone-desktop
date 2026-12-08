@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "glide-phone"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "futures-util",
