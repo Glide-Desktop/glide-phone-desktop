@@ -701,8 +701,8 @@ fn edge_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, 
     widget::Group::new(paint)
         .title(shell.t("Курсор на телефон", "Cursor to the phone"))
         .description(shell.t(
-            "Доведіть курсор до краю екрана — миша й клавіатура перейдуть на телефон. Ctrl+Alt+Esc повертає курсор.",
-            "Push the cursor past a screen edge and the mouse and keyboard go to the phone. Ctrl+Alt+Esc brings it back.",
+            "Доведіть курсор до краю екрана — миша й клавіатура перейдуть на телефон. Ctrl+Alt+Esc або рух курсора назад повертають його.",
+            "Push the cursor past a screen edge and the mouse and keyboard go to the phone. Ctrl+Alt+Esc or moving the cursor back brings it home.",
         ))
         .stacked_header(true)
         .push(padded(widget::segmented_fill(paint, &options, current, |edge| {

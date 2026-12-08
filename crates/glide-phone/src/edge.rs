@@ -2,7 +2,8 @@
 //! `InputCapture` portal: a 1 px transparent layer-shell strip on the chosen screen edge notices
 //! the pointer arriving there. The pointer is then locked to the strip (pointer constraints),
 //! keyboard focus and shortcuts are taken, and relative motion, buttons, scrolling and keys go
-//! to the phone until it hands the cursor back (or the user presses Ctrl+Alt+Esc).
+//! to the phone until it hands the cursor back. Two ways back never need the phone: Ctrl+Alt+Esc,
+//! and pushing the cursor back towards this screen well past where the phone would let it go.
 //!
 //! The Wayland side runs on its own thread; [`Translator`] turns what it reports into KDE
 //! Connect packets and is pure, so it is unit-tested.
@@ -114,7 +115,7 @@ pub enum Captured {
         shift: bool,
         logo: bool,
     },
-    /// The user took the cursor back (Ctrl+Alt+Esc) or the compositor ended the lock.
+    /// The user took the cursor back (Ctrl+Alt+Esc, pushing back) or the compositor ended the lock.
     TakenBack,
 }
 
@@ -231,6 +232,24 @@ impl Translator {
     }
 }
 
+/// Motion `(dx, dy)` measured into the phone: negative goes back towards this screen.
+#[must_use]
+pub fn into_phone(edge: Edge, dx: f64, dy: f64) -> f64 {
+    match edge {
+        Edge::Left => -dx,
+        Edge::Right => dx,
+        Edge::Top => -dy,
+        Edge::Bottom => dy,
+    }
+}
+
+/// Pixels pushed back past the entry point after which this computer takes the cursor back
+/// itself. A phone that answers lets go at the entry point already, so only a phone that is
+/// locked, asleep or gone ever gets here.
+// shortcut: depth is not capped at the phone's far side (its size is unknown here), so motion
+// past that side must be pushed back too; send the screen size in the request if that bites.
+pub const TAKE_BACK_PUSH: f64 = 150.0;
+
 enum Control {
     Release { along: i32 },
     Stop,
@@ -303,10 +322,15 @@ struct Strip {
     locked: Option<ZwpLockedPointerV1>,
     relative: Option<ZwpRelativePointerV1>,
     inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
+    /// The lock was asked for at the edge; capture starts only once the compositor confirms it,
+    /// so a pointer that slid off the strip first never leaves the keyboard with the phone.
+    pending: Option<u32>,
     capturing: bool,
     /// Re-armed once the pointer leaves the strip after a hand-back.
     armed: bool,
     along: i32,
+    /// How far the cursor went into the phone since it crossed (see [`into_phone`]).
+    depth: f64,
     closed: bool,
     xkb_context: xkb::Context,
     xkb: Option<(xkb::State, xkb::State)>,
@@ -409,9 +433,11 @@ fn setup(edge: Edge, emit: Box<dyn Fn(Captured) + Send>) -> Option<Setup> {
         locked: None,
         relative: None,
         inhibitor: None,
+        pending: None,
         capturing: false,
         armed: true,
         along: 0,
+        depth: 0.0,
         closed: false,
         xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
         xkb: None,
@@ -420,20 +446,52 @@ fn setup(edge: Edge, emit: Box<dyn Fn(Captured) + Send>) -> Option<Setup> {
 }
 
 impl Strip {
-    fn start_capture(&mut self, serial: u32, along: i32) {
+    /// The pointer reached the edge: ask for the lock (capture starts on `locked`).
+    fn request_capture(&mut self, serial: u32, along: i32) {
         let Some(pointer) = self.pointer.clone() else { return };
         self.locked =
             Some(self.constraints.lock_pointer(&self.surface, &pointer, None, Lifetime::Persistent, &self.qh, ()));
         self.relative = Some(self.relative_manager.get_relative_pointer(&pointer, &self.qh, ()));
+        self.surface.commit();
+        self.pending = Some(serial);
+        self.armed = false;
+        self.along = along;
+    }
+
+    /// The pointer left the strip before the lock held: forget it, the cursor stays here.
+    fn cancel_request(&mut self) {
+        self.pending = None;
+        self.drop_lock();
+        self.armed = true;
+    }
+
+    fn start_capture(&mut self, serial: u32) {
         self.layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         self.inhibitor =
             self.inhibit_manager.as_ref().map(|m| m.inhibit_shortcuts(&self.surface, &self.seat, &self.qh, ()));
         self.surface.commit();
-        pointer.set_cursor(serial, None, 0, 0);
+        if let Some(pointer) = &self.pointer {
+            pointer.set_cursor(serial, None, 0, 0);
+        }
         self.capturing = true;
-        self.armed = false;
-        self.along = along;
-        (self.emit)(Captured::Entered { along });
+        self.depth = 0.0;
+        (self.emit)(Captured::Entered { along: self.along });
+    }
+
+    fn drop_lock(&mut self) {
+        if let Some(locked) = self.locked.take() {
+            locked.destroy();
+        }
+        if let Some(relative) = self.relative.take() {
+            relative.destroy();
+        }
+    }
+
+    /// This computer takes the cursor back without the phone.
+    fn take_back(&mut self) {
+        let along = self.along;
+        self.end_capture(along);
+        (self.emit)(Captured::TakenBack);
     }
 
     fn end_capture(&mut self, along: i32) {
@@ -450,9 +508,7 @@ impl Strip {
             self.surface.commit();
             locked.destroy();
         }
-        if let Some(relative) = self.relative.take() {
-            relative.destroy();
-        }
+        self.drop_lock();
         if let Some(inhibitor) = self.inhibitor.take() {
             inhibitor.destroy();
         }
@@ -510,9 +566,7 @@ impl Strip {
         );
         if ctrl && alt && sym == xkb::keysyms::KEY_Escape {
             // The way out that always works, even if the phone never answers.
-            let along = self.along;
-            self.end_capture(along);
-            (self.emit)(Captured::TakenBack);
+            self.take_back();
             return;
         }
         let event = Captured::Key {
@@ -594,13 +648,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Strip {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } if surface == strip.surface => {
                 if strip.capturing {
                     pointer.set_cursor(serial, None, 0, 0);
-                } else if strip.armed {
+                } else if strip.armed && strip.pending.is_none() {
                     #[allow(clippy::cast_possible_truncation)]
                     let along = if strip.edge.vertical() { surface_y } else { surface_x } as i32;
-                    strip.start_capture(serial, along);
+                    strip.request_capture(serial, along);
                 }
             }
-            wl_pointer::Event::Leave { .. } if !strip.capturing => strip.armed = true,
+            wl_pointer::Event::Leave { .. } => {
+                if strip.capturing {
+                    // The compositor moved the pointer away: the cursor is this screen's again.
+                    strip.take_back();
+                    strip.armed = true;
+                } else if strip.pending.is_some() {
+                    strip.cancel_request();
+                } else {
+                    strip.armed = true;
+                }
+            }
             wl_pointer::Event::Button { button, state: WEnum::Value(state), .. } if strip.capturing => {
                 (strip.emit)(Captured::Button { code: button, pressed: state == wl_pointer::ButtonState::Pressed });
             }
@@ -621,6 +685,12 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Strip {
         if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
             && strip.capturing
         {
+            strip.depth += into_phone(strip.edge, dx, dy);
+            if strip.depth <= -TAKE_BACK_PUSH {
+                // Pushed back far past where the phone should have let go: it isn't answering.
+                strip.take_back();
+                return;
+            }
             (strip.emit)(Captured::Motion { dx, dy });
         }
     }
@@ -631,11 +701,15 @@ impl Dispatch<ZwpLockedPointerV1, ()> for Strip {
         strip: &mut Self, _: &ZwpLockedPointerV1, event: zwp_locked_pointer_v1::Event, (): &(), _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // The compositor ended the lock (another window took focus, ...): stop sending.
-        if matches!(event, zwp_locked_pointer_v1::Event::Unlocked) && strip.capturing {
-            let along = strip.along;
-            strip.end_capture(along);
-            (strip.emit)(Captured::TakenBack);
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                if let Some(serial) = strip.pending.take() {
+                    strip.start_capture(serial);
+                }
+            }
+            // The compositor ended the lock (another window took focus, ...): stop sending.
+            zwp_locked_pointer_v1::Event::Unlocked if strip.capturing => strip.take_back(),
+            _ => {}
         }
     }
 }
@@ -763,6 +837,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    #[test]
+    fn pushing_back_past_the_entry_is_measured_against_the_edge() {
+        assert!((into_phone(Edge::Right, 5.0, 9.0) - 5.0).abs() < f64::EPSILON);
+        assert!((into_phone(Edge::Left, 5.0, 9.0) + 5.0).abs() < f64::EPSILON);
+        assert!((into_phone(Edge::Top, 9.0, -4.0) - 4.0).abs() < f64::EPSILON);
+        assert!((into_phone(Edge::Bottom, 9.0, -4.0) + 4.0).abs() < f64::EPSILON);
+        // In 300, back 400: 100 short of the take-back; back 60 more crosses it.
+        let depth = [300.0, -400.0].into_iter().map(|dx| into_phone(Edge::Right, dx, 0.0)).sum::<f64>();
+        assert!(depth > -TAKE_BACK_PUSH);
+        assert!(depth + into_phone(Edge::Right, -60.0, 0.0) <= -TAKE_BACK_PUSH);
     }
 
     #[test]
