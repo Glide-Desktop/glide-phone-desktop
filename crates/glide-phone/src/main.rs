@@ -20,6 +20,51 @@ fn is_daemon_running() -> bool {
     dbus.name_has_owner(name).unwrap_or(false)
 }
 
+fn daemon_proxy() -> Option<PhoneDaemonProxyBlocking<'static>> {
+    let conn = zbus::blocking::Connection::session().ok()?;
+    PhoneDaemonProxyBlocking::new(&conn).ok()
+}
+
+fn open_window() {
+    let settings = glide_sdk::Settings::new("glide-phone")
+        .size(960.0, 680.0)
+        .min_size(520.0, 440.0)
+        .single_instance("org.glide.PhoneGui")
+        .chrome(glide_sdk::Chrome::Server);
+
+    let _ = glide_sdk::run::<PhoneApp>(settings);
+}
+
+async fn accept_connections(service: Arc<PhoneService>, listener: tokio::net::TcpListener) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer_addr)) => {
+                let s = service.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = s.handle_incoming_connection(stream, peer_addr).await {
+                        tracing::warn!(%peer_addr, %err, "phone incoming connection failed");
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::error!(%err, "phone TCP listener failed");
+                break;
+            }
+        }
+    }
+}
+
+async fn discover(service: Arc<PhoneService>) {
+    match bind_discovery_socket().await {
+        Ok(udp_socket) => {
+            if let Err(err) = service.run_discovery(Arc::new(udp_socket), Vec::new()).await {
+                tracing::error!(%err, "phone discovery stopped");
+            }
+        }
+        Err(err) => tracing::error!(%err, "phone discovery socket failed"),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
 
@@ -27,18 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if let Some(pos) = args.iter().position(|arg| arg == "--ring") {
         let dev_id = args.get(pos + 1).cloned().unwrap_or_default();
-        if let Ok(conn) = zbus::blocking::Connection::session()
-            && let Ok(proxy) = PhoneDaemonProxyBlocking::new(&conn)
-        {
+        if let Some(proxy) = daemon_proxy() {
             let _ = proxy.ring_phone(&dev_id);
         }
         return Ok(());
     }
 
     if args.iter().any(|arg| arg == "--stop") {
-        if let Ok(conn) = zbus::blocking::Connection::session()
-            && let Ok(proxy) = PhoneDaemonProxyBlocking::new(&conn)
-        {
+        if let Some(proxy) = daemon_proxy() {
             let _ = proxy.stop_alarm("");
         }
         return Ok(());
@@ -52,13 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if !is_daemon && is_daemon_running() {
         tracing::info!("connecting to running glide-phone daemon via D-Bus");
-        let settings = glide_sdk::Settings::new("glide-phone")
-            .size(960.0, 680.0)
-            .min_size(520.0, 440.0)
-            .single_instance("org.glide.PhoneGui")
-            .chrome(glide_sdk::Chrome::Server);
-
-        let _ = glide_sdk::run::<PhoneApp>(settings);
+        open_window();
         return Ok(());
     }
 
@@ -84,36 +119,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
-    let service_clone = service.clone();
-    rt.spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, peer_addr)) => {
-                    let s = service_clone.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = s.handle_incoming_connection(stream, peer_addr).await {
-                            tracing::warn!(%peer_addr, %err, "phone incoming connection failed");
-                        }
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(%err, "phone TCP listener failed");
-                    break;
-                }
-            }
-        }
-    });
-
-    rt.spawn(async move {
-        match bind_discovery_socket().await {
-            Ok(udp_socket) => {
-                if let Err(err) = service.run_discovery(Arc::new(udp_socket), Vec::new()).await {
-                    tracing::error!(%err, "phone discovery stopped");
-                }
-            }
-            Err(err) => tracing::error!(%err, "phone discovery socket failed"),
-        }
-    });
+    rt.spawn(accept_connections(service.clone(), listener));
+    rt.spawn(discover(service));
 
     if is_daemon {
         tracing::info!("running glide-phone as background daemon");
@@ -123,13 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let settings = glide_sdk::Settings::new("glide-phone")
-        .size(960.0, 680.0)
-        .min_size(520.0, 440.0)
-        .single_instance("org.glide.PhoneGui")
-        .chrome(glide_sdk::Chrome::Server);
-
-    let _ = glide_sdk::run::<PhoneApp>(settings);
+    open_window();
     Ok(())
 }
 
