@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use crate::protocol::packet::NetworkPacket;
 use crate::state::PacketSender;
@@ -230,7 +230,7 @@ impl Root {
 
 struct Player {
     state: Shared,
-    sender: PacketSender,
+    sender: Arc<Mutex<PacketSender>>,
 }
 
 impl Player {
@@ -238,7 +238,9 @@ impl Player {
         if let (Json::Object(map), Ok(state)) = (&mut body, self.state.lock()) {
             map.insert("player".into(), json!(state.player));
         }
-        let _ = self.sender.send(request(body));
+        if let Ok(sender) = self.sender.lock() {
+            let _ = sender.send(request(body));
+        }
     }
 
     fn snapshot(&self) -> RemotePlayer {
@@ -279,31 +281,31 @@ impl Player {
         if self.snapshot().is_playing { "Playing" } else { "Paused" }.into()
     }
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         let s = self.snapshot();
         let mut map = HashMap::new();
-        let put = |map: &mut HashMap<String, OwnedValue>, key: &str, value: Value<'_>| {
-            if let Ok(value) = OwnedValue::try_from(value) {
+        let put = |map: &mut HashMap<String, OwnedVariant>, key: &str, value: Variant<'_>| {
+            if let Ok(value) = OwnedVariant::try_from(value) {
                 map.insert(key.to_string(), value);
             }
         };
         if let Ok(path) = ObjectPath::try_from("/org/glide/phone/track") {
-            put(&mut map, "mpris:trackid", Value::from(path));
+            put(&mut map, "mpris:trackid", Variant::from(path));
         }
-        put(&mut map, "xesam:title", Value::from(s.title.as_str()));
+        put(&mut map, "xesam:title", Variant::from(s.title.as_str()));
         if !s.artist.is_empty() {
-            put(&mut map, "xesam:artist", Value::from(vec![s.artist.as_str()]));
+            put(&mut map, "xesam:artist", Variant::from(vec![s.artist.as_str()]));
         }
         if !s.album.is_empty() {
-            put(&mut map, "xesam:album", Value::from(s.album.as_str()));
+            put(&mut map, "xesam:album", Variant::from(s.album.as_str()));
         }
         if s.length > 0 {
-            put(&mut map, "mpris:length", Value::from(s.length.saturating_mul(1000)));
+            put(&mut map, "mpris:length", Variant::from(s.length.saturating_mul(1000)));
         }
         if let Some(file) = &s.art_file {
-            put(&mut map, "mpris:artUrl", Value::from(format!("file://{}", file.display())));
+            put(&mut map, "mpris:artUrl", Variant::from(format!("file://{}", file.display())));
         } else if s.art_url.starts_with("http") {
-            put(&mut map, "mpris:artUrl", Value::from(s.art_url.as_str()));
+            put(&mut map, "mpris:artUrl", Variant::from(s.art_url.as_str()));
         }
         map
     }
@@ -362,6 +364,7 @@ impl Player {
 pub struct Exported {
     connection: zbus::Connection,
     state: Shared,
+    sender: Arc<Mutex<PacketSender>>,
 }
 
 impl Exported {
@@ -370,18 +373,26 @@ impl Exported {
         address: Option<&str>, device_id: &str, device_name: &str, player: &RemotePlayer, sender: PacketSender,
     ) -> zbus::Result<Self> {
         let state: Shared = Arc::new(Mutex::new(player.clone()));
+        let sender = Arc::new(Mutex::new(sender));
         let name = format!("org.mpris.MediaPlayer2.glidephone.d{}.p{}", bus_safe(device_id), bus_safe(&player.player));
         let builder = match address {
-            Some(address) => zbus::connection::Builder::address(address)?,
-            None => zbus::connection::Builder::session()?,
+            Some(address) => zbus::connection::Builder::address(address),
+            None => zbus::connection::Builder::session(),
         };
         let connection = builder
-            .name(name)?
-            .serve_at("/org/mpris/MediaPlayer2", Root { identity: format!("{} ({device_name})", player.player) })?
-            .serve_at("/org/mpris/MediaPlayer2", Player { state: state.clone(), sender })?
+            .name(name)
+            .serve_at("/org/mpris/MediaPlayer2", Root { identity: format!("{} ({device_name})", player.player) })
+            .serve_at("/org/mpris/MediaPlayer2", Player { state: state.clone(), sender: sender.clone() })
             .build()
             .await?;
-        Ok(Self { connection, state })
+        Ok(Self { connection, state, sender })
+    }
+
+    /// Sends what the player is told to `sender` from now on: a phone that reconnects has a new one.
+    pub fn redirect(&self, sender: PacketSender) {
+        if let Ok(mut current) = self.sender.lock() {
+            *current = sender;
+        }
     }
 
     /// Copies the new state in and tells MPRIS clients what changed.
@@ -437,6 +448,9 @@ pub async fn run_exports(manager: Arc<tokio::sync::Mutex<crate::state::PhoneMana
         let keys: Vec<(String, String)> = wanted.iter().map(|(key, ..)| key.clone()).collect();
         exported.retain(|key, _| keys.contains(key));
         for (key, player, device_name, sender) in wanted {
+            if let (Some((export, _)), Some(sender)) = (exported.get(&key), &sender) {
+                export.redirect(sender.clone());
+            }
             match exported.get_mut(&key) {
                 Some((export, last)) if *last != player => {
                     export.update(&player).await;

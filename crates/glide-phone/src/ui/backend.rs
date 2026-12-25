@@ -20,12 +20,7 @@ pub fn global_manager() -> Option<&'static Arc<Mutex<PhoneManager>>> {
 
 fn proxy() -> Option<PhoneDaemonProxyBlocking<'static>> {
     static PROXY: OnceLock<Option<PhoneDaemonProxyBlocking<'static>>> = OnceLock::new();
-    PROXY
-        .get_or_init(|| {
-            let conn = zbus::blocking::Connection::session().ok()?;
-            PhoneDaemonProxyBlocking::new(&conn).ok()
-        })
-        .clone()
+    PROXY.get_or_init(|| PhoneDaemonProxyBlocking::session().ok()).clone()
 }
 
 /// Asks the running daemon over D-Bus, or without one this process' own manager; `None` when

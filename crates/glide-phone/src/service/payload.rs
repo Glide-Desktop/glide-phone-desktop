@@ -11,7 +11,7 @@ use crate::plugins::share::{SharePayload, handle_share_packet};
 use crate::protocol::packet::{NetworkPacket, PACKET_TYPE_NOTIFICATION, PACKET_TYPE_SHARE_REQUEST};
 
 const MAX_NOTIFICATION_PAYLOAD_BYTES: u64 = 512 * 1024;
-const MAX_SHARE_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SHARE_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const PAYLOAD_CONNECT_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(3);
 const PAYLOAD_IDLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
 const MAX_CONCURRENT_TRANSFERS: usize = 4;

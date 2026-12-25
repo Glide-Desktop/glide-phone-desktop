@@ -98,6 +98,8 @@ pub enum Captured {
     },
     /// The user took the cursor back (Ctrl+Alt+Esc, pushing back) or the compositor ended the lock.
     TakenBack,
+    /// The compositor removed the strip (its screen went away).
+    Closed,
 }
 
 const BTN_LEFT: u32 = 0x110;
@@ -208,7 +210,7 @@ impl Translator {
                     Vec::new() // modifiers alone, dead keys, ...
                 }
             }
-            Captured::TakenBack => Vec::new(),
+            Captured::TakenBack | Captured::Closed => Vec::new(),
         }
     }
 }

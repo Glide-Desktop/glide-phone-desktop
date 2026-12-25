@@ -21,12 +21,13 @@ debug = "line-tables-only"
 debug = false
 
 [workspace.dependencies]
-glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
-glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
-glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
-glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
-glide-sdk = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
-glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.2" }
+glide-app = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-bus = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-config = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-desktop = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-paint = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-sdk = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
+glide-theme = { git = "https://github.com/Glide-Desktop/glide-libs", tag = "v0.1.3" }
 tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 bitflags = "2.2.1"
@@ -35,7 +36,7 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1"
-zbus = "5"
+zbus = { version = "6", features = ["tokio"] }
 
 [workspace.lints.rust]
 future-incompatible = "warn"

@@ -31,10 +31,25 @@ pub use notifications::{
 pub use presenter::{PresenterEvent, handle_presenter_packet};
 pub use share::{SharePayload, create_share_text_packet, create_share_url_packet, handle_share_packet};
 
+static POPUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets this process show popups. Only the daemon does; tests never post to the user's desktop.
+pub fn enable_popups() {
+    POPUPS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Shows a popup and returns its id.
+pub(crate) async fn notify(popup: glide_sdk::system::Notification) -> zbus::Result<u32> {
+    if !POPUPS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(zbus::Error::Failure("popups are off".into()));
+    }
+    glide_sdk::system::notify(popup).await
+}
+
 pub(crate) fn announce(notification: glide_sdk::system::Notification) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-            let _ = glide_sdk::system::notify(notification).await;
+            let _ = notify(notification).await;
         });
     }
 }

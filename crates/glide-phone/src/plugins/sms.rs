@@ -205,7 +205,7 @@ pub fn announce(device_id: &str, message: Message, now_ms: i64) {
             .body(&message.body)
             .icon("mail-message-new-symbolic")
             .reply(crate::i18n::t(crate::i18n::Key::Reply), crate::i18n::t(crate::i18n::Key::ReplyHint));
-        if let Ok(id) = glide_sdk::system::notify(popup).await
+        if let Ok(id) = crate::plugins::notify(popup).await
             && id != 0
         {
             let mut popups = POPUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

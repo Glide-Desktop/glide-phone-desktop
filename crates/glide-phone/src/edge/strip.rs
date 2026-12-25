@@ -1,5 +1,5 @@
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -40,7 +40,7 @@ pub struct EdgeCapture {
 
 impl EdgeCapture {
     /// Puts the strip on `edge`; None without a Wayland session or the needed protocols.
-    pub fn start(edge: Edge, emit: impl Fn(Captured) + Send + 'static) -> Option<Self> {
+    pub fn start(edge: Edge, emit: impl Fn(Captured) + Send + Sync + 'static) -> Option<Self> {
         let mut fds = [0; 2];
         // SAFETY: pipe2 fills two fresh descriptors we then own.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -52,7 +52,13 @@ impl EdgeCapture {
         let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("glide-phone-edge".into())
-            .spawn(move || run(edge, Box::new(emit), &receiver, &wake_read, &ready_tx))
+            .spawn(move || {
+                let emit = Arc::new(emit);
+                let events = emit.clone();
+                if run(edge, Box::new(move |event| events(event)), &receiver, &wake_read, &ready_tx) {
+                    emit(Captured::Closed);
+                }
+            })
             .ok()?;
         // Wait until the strip exists (or failed), so callers know whether it works.
         ready_rx.recv_timeout(std::time::Duration::from_secs(5)).ok().filter(|ok| *ok)?;
@@ -112,18 +118,19 @@ struct Strip {
     xkb: Option<(xkb::State, xkb::State)>,
 }
 
+/// Runs the strip until it is stopped; true when it ended on its own.
 fn run(
     edge: Edge, emit: Box<dyn Fn(Captured) + Send>, control: &mpsc::Receiver<Control>, wake: &OwnedFd,
     ready: &mpsc::Sender<bool>,
-) {
+) -> bool {
     let Some((connection, mut queue, mut strip)) = setup(edge, emit) else {
         let _ = ready.send(false);
-        return;
+        return false;
     };
     // The compositor answers the first commit with a size; without it there is no strip.
     if queue.roundtrip(&mut strip).is_err() || strip.size == (0, 0) || strip.closed {
         let _ = ready.send(false);
-        return;
+        return false;
     }
     let _ = ready.send(true);
     loop {
@@ -137,7 +144,7 @@ fn run(
             unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
             if fds[0].revents & libc::POLLIN != 0 {
                 if guard.read().is_err() {
-                    return;
+                    return true;
                 }
             } else {
                 drop(guard);
@@ -147,12 +154,12 @@ fn run(
             while unsafe { libc::read(wake.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
         }
         if queue.dispatch_pending(&mut strip).is_err() || strip.closed {
-            return;
+            return true;
         }
         while let Ok(message) = control.try_recv() {
             match message {
                 Control::Release { along } => strip.end_capture(along),
-                Control::Stop => return,
+                Control::Stop => return false,
             }
         }
     }

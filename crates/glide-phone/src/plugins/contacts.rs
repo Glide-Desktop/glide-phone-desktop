@@ -73,10 +73,12 @@ pub fn on_uids(dir: &std::path::Path, body: &Json) -> Option<NetworkPacket> {
         }
         keep
     });
-    // Remember every listed timestamp (also the ones about to be fetched, so a later list
-    // doesn't fetch them twice); only uids in the index may be stored by on_vcards.
+    // Only uids in the index may be stored by on_vcards. A negative timestamp marks a card that
+    // was asked for; until it arrives, every list asks again.
+    let asked: std::collections::HashSet<&str> = wanted.iter().map(String::as_str).collect();
     for uid in &uids {
-        index.insert(uid.clone(), stamp(uid));
+        let stamp = stamp(uid);
+        index.insert(uid.clone(), if asked.contains(uid.as_str()) { stamp.saturating_neg() } else { stamp });
     }
     save_index(dir, &index);
     (!wanted.is_empty()).then(|| NetworkPacket::new(PACKET_TYPE_REQUEST_VCARDS, json!({ "uids": wanted })))
@@ -85,13 +87,15 @@ pub fn on_uids(dir: &std::path::Path, body: &Json) -> Option<NetworkPacket> {
 /// The phone sent vCards: store the ones it listed (never unrequested extras).
 pub fn on_vcards(dir: &std::path::Path, body: &Json) -> usize {
     let Some(uids) = body.get("uids").and_then(Json::as_array) else { return 0 };
-    let index = load_index(dir);
+    let mut index = load_index(dir);
     let mut stored = 0;
-    for uid in uids.iter().filter_map(Json::as_str).filter(|uid| index.contains_key(*uid)) {
+    for uid in uids.iter().filter_map(Json::as_str) {
+        let Some(stamp) = index.get_mut(uid) else { continue };
         if let Some(vcard) = body.get(uid).and_then(Json::as_str)
             && vcard.len() <= MAX_VCARD_BYTES
             && glide_config::write_atomic(&dir.join(format!("{}.vcf", safe(uid))), vcard.as_bytes(), 0o600).is_ok()
         {
+            *stamp = stamp.saturating_abs();
             stored += 1;
         }
     }
@@ -182,6 +186,8 @@ mod tests {
         let second = on_uids(&dir, &json!({"uids": ["a"], "a": 5})).expect("fetch a again");
         assert_eq!(second.body["uids"], json!(["a"]));
         assert!(!dir.join("b.vcf").exists());
+        assert!(on_uids(&dir, &json!({"uids": ["a"], "a": 5})).is_some(), "it never arrived");
+        on_vcards(&dir, &json!({"uids": ["a"], "a": "BEGIN:VCARD\nFN:Мамуся\nEND:VCARD"}));
         assert!(on_uids(&dir, &json!({"uids": ["a"], "a": 5})).is_none(), "nothing new");
         let _ = std::fs::remove_dir_all(&dir);
     }

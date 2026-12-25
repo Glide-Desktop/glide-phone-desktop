@@ -92,6 +92,12 @@ impl PhoneManager {
             self.pairing_timestamps.remove(id);
             self.pairing_ids.remove(id);
             self.explicit_pairings.remove(id);
+            self.last_addresses.remove(id);
+            self.activity.glide.remove(id);
+            self.action_receivers.remove(id);
+            self.image_clipboard_peers.remove(id);
+            self.volume_receivers.remove(id);
+            self.share_input.receivers.remove(id);
             self.devices.remove(id);
             tracing::info!(device_id = %id, "expired offline discovery entry");
         }
@@ -201,6 +207,13 @@ impl PhoneManager {
             self.end_share_input(); // a phone that went away can't give the cursor back
         }
         self.refresh_share_input();
+        // A drag or pen stroke the phone was in the middle of would otherwise never end.
+        if let Some(input) = &self.input {
+            input.send(vec![crate::input::Action::Release(crate::input::BTN_LEFT)]);
+        }
+        if let Some(digitizer) = &self.digitizer {
+            digitizer.session(crate::plugins::digitizer::Session::End);
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             let id = device_id.to_string();
             tokio::spawn(async move { sftp::unmount(&id).await });

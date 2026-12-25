@@ -8,10 +8,10 @@ use glide_phone::service::PhoneService;
 use glide_phone::ui::{PhoneApp, set_global_manager};
 
 fn is_daemon_running() -> bool {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
+    let Ok(conn) = glide_bus::Connection::session() else {
         return false;
     };
-    let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+    let Ok(dbus) = glide_bus::fdo::DBusProxy::new(&conn) else {
         return false;
     };
     let Ok(name) = "org.glide.Phone".try_into() else {
@@ -21,8 +21,7 @@ fn is_daemon_running() -> bool {
 }
 
 fn daemon_proxy() -> Option<PhoneDaemonProxyBlocking<'static>> {
-    let conn = zbus::blocking::Connection::session().ok()?;
-    PhoneDaemonProxyBlocking::new(&conn).ok()
+    PhoneDaemonProxyBlocking::session().ok()
 }
 
 fn open_window() {
@@ -46,9 +45,10 @@ async fn accept_connections(service: Arc<PhoneService>, listener: tokio::net::Tc
                     }
                 });
             }
+            // Out of descriptors, or a peer that hung up at once: it passes.
             Err(err) => {
-                tracing::error!(%err, "phone TCP listener failed");
-                break;
+                tracing::warn!(%err, "phone TCP listener failed; trying again");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
     }
@@ -106,7 +106,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let service = Arc::new(service);
 
     set_global_manager(service.manager());
-    start_watchers(&rt, &service.manager());
 
     // Autostart and D-Bus activation can start two daemons at once: only the one that gets
     // the bus name may run. Exit right away otherwise; returning would wait for the runtime
@@ -119,14 +118,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
+    start_watchers(&rt, &service.manager());
     rt.spawn(accept_connections(service.clone(), listener));
     rt.spawn(discover(service));
 
     if is_daemon {
         tracing::info!("running glide-phone as background daemon");
         rt.block_on(async {
-            let _ = tokio::signal::ctrl_c().await;
-        });
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminated = signal(SignalKind::terminate())?;
+            tokio::select! {
+                stopped = tokio::signal::ctrl_c() => stopped,
+                _ = terminated.recv() => Ok(()),
+            }
+        })?;
         return Ok(());
     }
 
@@ -136,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 /// Follows this computer's state that phones mirror: media players and the clipboard.
 fn start_watchers(rt: &tokio::runtime::Runtime, manager: &Arc<tokio::sync::Mutex<glide_phone::PhoneManager>>) {
+    glide_phone::plugins::enable_popups();
     rt.block_on(async { manager.lock().await.enable_remote_input() });
     let manager = manager.clone();
     let _guard = rt.enter();
@@ -153,16 +159,25 @@ fn start_watchers(rt: &tokio::runtime::Runtime, manager: &Arc<tokio::sync::Mutex
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         edge_manager.lock().await.enable_share_input(events);
         while let Some(event) = received.recv().await {
+            if matches!(event, glide_phone::edge::Captured::Closed) {
+                // Let the screens settle before the strip goes back up.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             edge_manager.lock().await.on_captured(&event);
         }
     });
     // New screenshots taken here go to the phones (when the user turned that on).
     if let Some(pictures) = glide_phone::plugins::screenshots::pictures_dir() {
-        let shots_manager = manager.clone();
-        rt.spawn(glide_phone::plugins::screenshots::watch(pictures, std::time::Duration::from_secs(2), move |path| {
-            let manager = shots_manager.clone();
-            tokio::spawn(async move { manager.lock().await.screenshot_taken(&path) });
-        }));
+        let (asked, shots_manager) = (manager.clone(), manager.clone());
+        rt.spawn(glide_phone::plugins::screenshots::watch(
+            pictures,
+            std::time::Duration::from_secs(2),
+            async move || asked.lock().await.send_screenshots(),
+            move |path| {
+                let manager = shots_manager.clone();
+                tokio::spawn(async move { manager.lock().await.screenshot_taken(&path) });
+            },
+        ));
     }
     let battery_manager = manager.clone();
     rt.spawn(glide_phone::plugins::battery::watch(move |packet| {

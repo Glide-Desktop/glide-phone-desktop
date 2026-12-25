@@ -70,3 +70,31 @@ fn a_peer_is_only_dialled_on_a_port_of_the_protocol_range() {
         assert!(!announces_usable_port(Some(foreign)), "{foreign}");
     }
 }
+
+#[tokio::test]
+async fn a_certificate_other_than_the_paired_one_is_not_admitted() {
+    use crate::config::{PairedDevice, PhoneConfig};
+    use crate::crypto::cert::IdentityCert;
+    let id = "0123456789abcdef0123456789abcdef";
+    let certs = ["ours", "paired", "stranger"].map(|name| IdentityCert::generate(name).unwrap());
+    let [ours, paired, stranger] = certs;
+    let known =
+        PairedDevice { id: id.into(), name: "Pixel".into(), fingerprint: paired.fingerprint.clone(), last_seen: None };
+    let config = PhoneConfig {
+        device_id: "local_1234567890123456789012345678".into(),
+        device_name: "Laptop".into(),
+        cert_pem: ours.cert_pem.clone(),
+        key_pem: ours.key_pem.clone(),
+        cert_der: ours.cert_der.clone(),
+        key_der: ours.key_der.clone(),
+        paired_devices: [(id.to_string(), known)].into(),
+        config_path: None,
+    };
+    let manager = std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::PhoneManager::new(config, ours)));
+    let service = super::PhoneService { manager: manager.clone(), tcp_port: 0 };
+    let identity = service.local_identity(id.into(), "Pixel".into());
+    let (sender, _sent) = tokio::sync::mpsc::unbounded_channel();
+    assert!(service.admit(&identity, sender.clone(), stranger.cert_der).await.is_none());
+    assert!(!manager.lock().await.is_connected(id));
+    assert_eq!(service.admit(&identity, sender, paired.cert_der).await, Some((true, "Pixel".into())));
+}

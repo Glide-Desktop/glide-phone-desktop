@@ -141,7 +141,8 @@ impl PhoneManager {
                 return;
             }
             let timestamp = clipboard.timestamp.unwrap_or(packet.id);
-            if self.clipboard.as_ref().is_none_or(|(_, current)| timestamp >= *current) {
+            // Something copied just now wins whatever the phone's clock says.
+            if !connect || self.clipboard.as_ref().is_none_or(|(_, current)| timestamp >= *current) {
                 if self.clipboard.as_ref().is_none_or(|(current, _)| *current != clipboard.content) {
                     clipboard::apply(&clipboard.content);
                 }

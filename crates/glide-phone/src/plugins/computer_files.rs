@@ -26,12 +26,14 @@ pub fn root() -> Option<PathBuf> {
 #[must_use]
 pub fn resolve(root: &Path, relative: &str) -> Option<PathBuf> {
     let parts = crate::plugins::sftp::safe_relative(relative)?;
-    if parts.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
-        return None; // hidden files and folders (keys, configs) stay private
+    // Hidden files and folders (keys, configs) stay private, also behind a visible link.
+    let hidden = |path: &Path| path.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    if hidden(&parts) {
+        return None;
     }
     let base = root.canonicalize().ok()?;
     let real = base.join(parts).canonicalize().ok()?;
-    real.starts_with(&base).then_some(real)
+    real.strip_prefix(&base).is_ok_and(|inside| !hidden(inside)).then_some(real)
 }
 
 fn relative_name(relative: &str) -> String {
@@ -93,6 +95,8 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let _ = std::os::unix::fs::symlink(&outside, root.join("escape"));
 
+        let _ = std::os::unix::fs::symlink(root.join(".ssh"), root.join("keys"));
+
         let top = listing(&root, "");
         let names: Vec<&str> =
             top.body["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
@@ -106,6 +110,7 @@ mod tests {
         assert!(resolve(&root, "../etc/passwd").is_none());
         assert!(resolve(&root, ".ssh/id_ed25519").is_none());
         assert!(resolve(&root, "escape").is_none());
+        assert!(resolve(&root, "keys/id_ed25519").is_none());
         assert_eq!(listing(&root, "../..").body["error"], "missing");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);

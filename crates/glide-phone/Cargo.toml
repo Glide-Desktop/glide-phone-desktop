@@ -9,15 +9,16 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures-util = "0.3"
+glide-bus.workspace = true
 glide-config.workspace = true
 glide-desktop.workspace = true
 glide-paint.workspace = true
 glide-sdk.workspace = true
 glide-theme.workspace = true
 libc = "0.2"
-rcgen = "0.13"
+rcgen = "0.14"
 ring = "0.17"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = "0.23"
 rustls-pki-types = "1"
 serde.workspace = true
 serde_json.workspace = true
@@ -34,7 +35,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon = "0.9"
 x509-parser = "0.18"
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 
 [dev-dependencies]
 glide-app = { workspace = true, features = ["test-bus"] }

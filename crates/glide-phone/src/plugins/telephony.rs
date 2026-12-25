@@ -126,7 +126,7 @@ pub fn handle(device_id: &str, device_name: &str, body: &Json, sender: Option<Pa
                     if let Some(picture) = &picture {
                         note = note.image(picture);
                     }
-                    if let Ok(id) = glide_sdk::system::notify(note).await {
+                    if let Ok(id) = crate::plugins::notify(note).await {
                         state.notification = Some(id);
                         drop(guard);
                         wait_for_mute(id, sender).await;
@@ -141,7 +141,7 @@ pub fn handle(device_id: &str, device_name: &str, body: &Json, sender: Option<Pa
                 if let Some(picture) = &picture {
                     note = note.image(picture);
                 }
-                let _ = glide_sdk::system::notify(note).await;
+                let _ = crate::plugins::notify(note).await;
                 resume_media(std::mem::take(&mut state.paused)).await;
             }
             Call::Ended => resume_media(std::mem::take(&mut state.paused)).await,

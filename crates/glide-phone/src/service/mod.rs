@@ -274,12 +274,16 @@ impl PhoneService {
         let peer_cert =
             tls_stream.get_ref().1.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
 
-        self.handle_connection_stream(tls_stream, connect_addr, peer_cert, &target_device_id, PROTOCOL_VERSION).await
+        self.handle_connection_stream(tls_stream, connect_addr, peer_cert, &target_device_id, PROTOCOL_VERSION, None)
+            .await
     }
 
     pub async fn handle_incoming_connection(
         &self, mut stream: TcpStream, peer_addr: SocketAddr,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Strangers can open connections and say nothing; only so many may wait at a time.
+        static HANDSHAKES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+        let handshake = HANDSHAKES.try_acquire()?;
         let line = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_plaintext_line(&mut stream)).await??;
         let pre_tls_pkt = NetworkPacket::parse(&line)?;
         if pre_tls_pkt.packet_type != PACKET_TYPE_IDENTITY {
@@ -320,6 +324,7 @@ impl PhoneService {
             peer_cert,
             &pre_tls_identity.device_id,
             pre_tls_identity.protocol_version,
+            Some(handshake),
         )
         .await
     }

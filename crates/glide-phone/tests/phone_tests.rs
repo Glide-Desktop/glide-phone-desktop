@@ -1084,11 +1084,8 @@ async fn phone_daemon_dbus_api() {
 
     if let Some(bus) = glide_app::test_bus::private_bus() {
         let server = zbus::connection::Builder::address(bus.address.as_str())
-            .unwrap()
             .name("org.glide.Phone")
-            .unwrap()
             .serve_at("/org/glide/Phone", PhoneDaemon::new(shared.clone()))
-            .unwrap()
             .build()
             .await
             .unwrap();
@@ -1097,7 +1094,7 @@ async fn phone_daemon_dbus_api() {
             mgr.handle_packet("phone_1", &NetworkPacket::new("kdeconnect.presenter", json!({"dx": 0.25, "dy": -0.5})))
                 .unwrap();
         }
-        let client = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+        let client = zbus::connection::Builder::address(bus.address.as_str()).build().await.unwrap();
         let reply = client
             .call_method(
                 Some("org.glide.Phone"),
@@ -1277,9 +1274,9 @@ async fn tls_rejects_certificate_without_matching_private_key() {
     let attacker = IdentityCert::generate("attacker_0123456789abcdef0123456").unwrap();
     let victim = IdentityCert::generate("victim_0123456789abcdef012345678").unwrap();
     let key = PrivateKeyDer::Pkcs8(attacker.key_der.clone().into());
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
     let forged = CertifiedKey::new(vec![CertificateDer::from(victim.cert_der.clone())], signing_key);
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -1470,6 +1467,11 @@ fn the_computers_clipboard_follows_to_paired_phones_and_newer_wins_on_connect() 
     let stale = NetworkPacket::new(PACKET_TYPE_CLIPBOARD_CONNECT, json!({"content": "old", "timestamp": 0}));
     manager.handle_packet("pinned", &stale).expect("handled");
     assert_eq!(manager.clipboard_text().as_deref(), Some("скопійовано"));
+
+    // Copied on the phone just now: taken even when the phone's clock is behind.
+    let copied = NetworkPacket::new(PACKET_TYPE_CLIPBOARD, json!({"content": "new", "timestamp": 5}));
+    manager.handle_packet("pinned", &copied).expect("handled");
+    assert_eq!(manager.clipboard_text().as_deref(), Some("new"));
 }
 
 #[tokio::test]
@@ -1532,7 +1534,7 @@ fn a_clipboard_image_is_taken_only_from_a_phone_that_shares_them() {
 mod fake_player {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
-    use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+    use zbus::{ObjectPath, OwnedVariant, Variant};
 
     pub struct Root;
     #[zbus::interface(name = "org.mpris.MediaPlayer2")]
@@ -1559,15 +1561,15 @@ mod fake_player {
             self.calls.lock().unwrap().push(format!("SetPosition {track} {position}"));
         }
         #[zbus(property)]
-        fn metadata(&self) -> HashMap<String, OwnedValue> {
+        fn metadata(&self) -> HashMap<String, OwnedVariant> {
             let mut map = HashMap::new();
-            map.insert("xesam:title".into(), OwnedValue::try_from(Value::from("Пісня")).unwrap());
-            map.insert("xesam:artist".into(), OwnedValue::try_from(Value::from(vec!["Гурт"])).unwrap());
-            map.insert("mpris:length".into(), OwnedValue::from(240_000_000i64));
-            map.insert("mpris:artUrl".into(), OwnedValue::try_from(Value::from(super::FAKE_ART_URL)).unwrap());
+            map.insert("xesam:title".into(), OwnedVariant::try_from(Variant::from("Пісня")).unwrap());
+            map.insert("xesam:artist".into(), OwnedVariant::try_from(Variant::from(vec!["Гурт"])).unwrap());
+            map.insert("mpris:length".into(), OwnedVariant::from(240_000_000i64));
+            map.insert("mpris:artUrl".into(), OwnedVariant::try_from(Variant::from(super::FAKE_ART_URL)).unwrap());
             map.insert(
                 "mpris:trackid".into(),
-                OwnedValue::try_from(Value::from(ObjectPath::try_from("/track/1").unwrap())).unwrap(),
+                OwnedVariant::try_from(Variant::from(ObjectPath::try_from("/track/1").unwrap())).unwrap(),
             );
             map
         }
@@ -1619,17 +1621,13 @@ async fn the_phone_sees_and_controls_this_computers_media_players() {
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let volume = std::sync::Arc::new(std::sync::Mutex::new(0.5));
     let _player = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
         .name("org.mpris.MediaPlayer2.fake")
-        .unwrap()
         .serve_at("/org/mpris/MediaPlayer2", fake_player::Root)
-        .unwrap()
         .serve_at("/org/mpris/MediaPlayer2", fake_player::Player { calls: calls.clone(), volume: volume.clone() })
-        .unwrap()
         .build()
         .await
         .unwrap();
-    let conn = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+    let conn = zbus::connection::Builder::address(bus.address.as_str()).build().await.unwrap();
 
     let names = refresh(&conn).await;
     assert_eq!(names, ["Плеєр"]);
@@ -1725,7 +1723,7 @@ async fn the_phones_players_are_mirrored_and_driven_from_this_computer() {
     let Some(bus) = glide_app::test_bus::private_bus() else { return };
     let player = manager.phone_media["pinned"]["Spotify"].clone();
     let _export = Exported::publish(Some(&bus.address), "pinned", "Pixel", &player, sender).await.expect("publish");
-    let client = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+    let client = zbus::connection::Builder::address(bus.address.as_str()).build().await.unwrap();
     let dbus = zbus::fdo::DBusProxy::new(&client).await.unwrap();
     let name = dbus
         .list_names()
@@ -1757,8 +1755,8 @@ async fn this_computers_notifications_are_picked_up_for_the_phone() {
         let _ = tx.send(n);
     }));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let app = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
-    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> = std::collections::HashMap::new();
+    let app = zbus::connection::Builder::address(bus.address.as_str()).build().await.unwrap();
+    let hints: std::collections::HashMap<&str, zbus::Variant<'_>> = std::collections::HashMap::new();
     for (name, summary) in [("glide-phone", "from the phone"), ("Firefox", "Завантажено")] {
         // Nobody serves the name on this bus; the monitor still sees the call.
         let _ = app
@@ -1823,7 +1821,7 @@ async fn a_second_daemon_cannot_take_the_bus_name_and_learns_it_at_once() {
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
     let manager =
         std::sync::Arc::new(tokio::sync::Mutex::new(PhoneManager::new(local_config(&cert, Vec::new()), cert)));
-    let builder = || zbus::connection::Builder::address(bus.address.as_str()).unwrap();
+    let builder = || zbus::connection::Builder::address(bus.address.as_str());
     let _first = start_dbus_service_on(builder(), manager.clone()).await.expect("the first daemon gets the name");
     let second = tokio::time::timeout(std::time::Duration::from_secs(5), start_dbus_service_on(builder(), manager))
         .await
@@ -1880,6 +1878,13 @@ fn the_cursor_goes_over_to_the_phone_at_the_edge_and_comes_back() {
     // The phone hands it back: further input stays here.
     let back = NetworkPacket::new("kdeconnect.shareinputdevices", json!({ "releaseDeltax": 0, "releaseDeltay": 280 }));
     manager.handle_packet("pinned", &back).expect("handled");
+    manager.on_captured(&Captured::Motion { dx: 1.0, dy: 1.0 });
+    assert!(drain().is_empty());
+
+    // The strip is gone (its screen went away): the phone no longer has the cursor.
+    manager.on_captured(&Captured::Entered { along: 1 });
+    drain();
+    manager.on_captured(&Captured::Closed);
     manager.on_captured(&Captured::Motion { dx: 1.0, dy: 1.0 });
     assert!(drain().is_empty());
     assert!(manager.set_share_input_edge(None));
@@ -1952,7 +1957,7 @@ async fn files_can_be_shared_over_dbus() {
         std::sync::Arc::new(tokio::sync::Mutex::new(PhoneManager::new(local_config(&cert, vec![paired]), cert)));
     let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
     manager.lock().await.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
-    let builder = || zbus::connection::Builder::address(bus.address.as_str()).unwrap();
+    let builder = || zbus::connection::Builder::address(bus.address.as_str());
     let _daemon = start_dbus_service_on(builder(), manager.clone()).await.expect("daemon");
     let client = builder().build().await.expect("client");
     let file = std::env::temp_dir().join(format!("glide-dbus-share-{}.txt", std::process::id()));

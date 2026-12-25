@@ -53,13 +53,25 @@ fn scan(folders: &[(PathBuf, bool)]) -> HashMap<PathBuf, u64> {
 }
 
 /// Calls `new_screenshot` for every screenshot that appears in `pictures` (or its Screenshots
-/// folder) from now on, once it has stopped growing.
-pub async fn watch(pictures: PathBuf, interval: Duration, new_screenshot: impl Fn(PathBuf)) {
+/// folder) while `wanted`, once it has stopped growing.
+pub async fn watch(
+    pictures: PathBuf, interval: Duration, wanted: impl AsyncFn() -> bool, new_screenshot: impl Fn(PathBuf),
+) {
     let folders = [(pictures.clone(), false), (pictures.join("Screenshots"), true)];
-    let mut known = scan(&folders);
+    let mut known = HashMap::new();
+    let mut following = false;
     let mut growing: HashMap<PathBuf, u64> = HashMap::new();
     loop {
+        let resumed = !std::mem::replace(&mut following, wanted().await);
+        if following && resumed {
+            // What was taken meanwhile stays here.
+            known = scan(&folders);
+            growing.clear();
+        }
         tokio::time::sleep(interval).await;
+        if !following {
+            continue;
+        }
         let now = scan(&folders);
         for (path, size) in &now {
             if known.contains_key(path) {
@@ -97,9 +109,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("glide-screenshot-1.png"), b"old").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let watcher = tokio::spawn(watch(dir.clone(), Duration::from_millis(50), move |p| {
-            let _ = tx.send(p);
-        }));
+        let (switch, on) = tokio::sync::watch::channel(true);
+        let watcher = tokio::spawn(watch(
+            dir.clone(),
+            Duration::from_millis(50),
+            async move || *on.borrow(),
+            move |p| {
+                let _ = tx.send(p);
+            },
+        ));
         tokio::time::sleep(Duration::from_millis(80)).await;
         std::fs::write(dir.join("wallpaper.png"), b"not a screenshot").unwrap();
         std::fs::write(dir.join("glide-screenshot-2.png"), b"new").unwrap();
@@ -107,6 +125,12 @@ mod tests {
         assert_eq!(got.file_name().unwrap(), "glide-screenshot-2.png");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(rx.try_recv().is_err(), "the old one and the wallpaper are not reported");
+        switch.send(false).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        std::fs::write(dir.join("glide-screenshot-3.png"), b"while off").unwrap();
+        switch.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rx.try_recv().is_err(), "taken while it was off");
         watcher.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

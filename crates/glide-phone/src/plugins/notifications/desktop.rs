@@ -69,7 +69,7 @@ pub(super) fn dispatch_desktop_notification(device_name: &str, active: &ActiveNo
             if let Some(id) = existing_id {
                 notification = notification.replaces(id);
             }
-            if let Ok(id) = glide_sdk::system::notify(notification).await
+            if let Ok(id) = crate::plugins::notify(notification).await
                 && id != 0
             {
                 remember_desktop_notify_id(seq, id);

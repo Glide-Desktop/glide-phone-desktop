@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::StreamExt as _;
 use serde_json::json;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use crate::protocol::packet::{NetworkPacket, PACKET_TYPE_NOTIFICATION};
 
@@ -23,7 +23,7 @@ pub struct DesktopNotification {
 }
 
 /// The `Notify(susssasa{sv}i)` arguments we care about.
-type NotifyArgs = (String, u32, String, String, String, Vec<String>, HashMap<String, OwnedValue>, i32);
+type NotifyArgs = (String, u32, String, String, String, Vec<String>, HashMap<String, OwnedVariant>, i32);
 
 #[must_use]
 pub fn from_args(args: &NotifyArgs) -> DesktopNotification {
@@ -76,10 +76,7 @@ pub async fn watch(on_notification: impl Fn(DesktopNotification) + Send + 'stati
 /// [`watch`] on the bus at `address` (the session bus when `None`).
 pub async fn watch_bus(address: Option<String>, on_notification: impl Fn(DesktopNotification) + Send + 'static) {
     let conn = match address {
-        Some(address) => match zbus::connection::Builder::address(address.as_str()) {
-            Ok(builder) => builder.build().await,
-            Err(err) => Err(err),
-        },
+        Some(address) => zbus::connection::Builder::address(address.as_str()).build().await,
         None => zbus::Connection::session().await,
     };
     let Ok(conn) = conn else { return };
@@ -114,7 +111,7 @@ mod tests {
     fn args(app: &str, summary: &str, body: &str, transient: bool) -> NotifyArgs {
         let mut hints = HashMap::new();
         if transient {
-            hints.insert("transient".to_string(), OwnedValue::from(true));
+            hints.insert("transient".to_string(), OwnedVariant::from(true));
         }
         (app.into(), 0, String::new(), summary.into(), body.into(), Vec::new(), hints, -1)
     }

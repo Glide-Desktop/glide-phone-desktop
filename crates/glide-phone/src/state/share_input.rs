@@ -101,6 +101,12 @@ impl PhoneManager {
 
     /// Something happened at the strip: forward it to the phone that has the cursor.
     pub fn on_captured(&mut self, event: &Captured) {
+        if matches!(event, Captured::Closed) {
+            self.share_input.target = None;
+            self.share_input.capture = None;
+            self.refresh_share_input();
+            return;
+        }
         let Some(edge) = self.share_input.edge else { return };
         if let Captured::Entered { along } = event {
             // The phone that had it last, else the first connected one that takes it.

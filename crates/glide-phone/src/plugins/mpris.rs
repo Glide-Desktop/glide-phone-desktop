@@ -3,13 +3,13 @@
 //! loop/shuffle, seeking and album art, all through MPRIS on the session bus.
 
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
 use futures_util::StreamExt as _;
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::Mutex;
-use zbus::zvariant::{OwnedValue, Value};
-use zbus::{Connection, MatchRule, MessageStream, Proxy};
+use zbus::{Connection, MatchRule, MessageStream, OwnedVariant, Proxy, Variant};
 
 use crate::protocol::packet::NetworkPacket;
 
@@ -107,12 +107,12 @@ async fn name_of_owner(conn: &Connection, owner: &str) -> Option<String> {
     players.by_name.iter().find(|(_, b)| *b == bus).map(|(name, _)| name.clone())
 }
 
-fn text(value: &Value<'_>) -> Option<String> {
+fn text(value: &Variant<'_>) -> Option<String> {
     match value {
-        Value::Str(s) => Some(s.to_string()),
-        Value::ObjectPath(p) => Some(p.to_string()),
-        Value::Value(inner) => text(inner),
-        Value::Array(items) => {
+        Variant::Str(s) => Some(s.to_string()),
+        Variant::ObjectPath(p) => Some(p.to_string()),
+        Variant::Variant(inner) => text(inner),
+        Variant::Array(items) => {
             let parts: Vec<String> = items.iter().filter_map(text).collect();
             (!parts.is_empty()).then(|| parts.join(", "))
         }
@@ -120,14 +120,14 @@ fn text(value: &Value<'_>) -> Option<String> {
     }
 }
 
-fn number(value: &Value<'_>) -> Option<i64> {
+fn number(value: &Variant<'_>) -> Option<i64> {
     match value {
-        Value::I64(v) => Some(*v),
-        Value::U64(v) => i64::try_from(*v).ok(),
-        Value::I32(v) => Some(i64::from(*v)),
-        Value::U32(v) => Some(i64::from(*v)),
-        Value::F64(v) => Some(*v as i64),
-        Value::Value(inner) => number(inner),
+        Variant::I64(v) => Some(*v),
+        Variant::U64(v) => i64::try_from(*v).ok(),
+        Variant::I32(v) => Some(i64::from(*v)),
+        Variant::U32(v) => Some(i64::from(*v)),
+        Variant::F64(v) => Some(*v as i64),
+        Variant::Variant(inner) => number(inner),
         _ => None,
     }
 }
@@ -138,13 +138,13 @@ pub async fn state_packet(conn: &Connection, name: &str) -> Option<NetworkPacket
     let player = proxy(conn, &bus, PLAYER).await.ok()?;
     let mut body = Map::new();
     body.insert("player".into(), json!(name));
-    if let Ok(metadata) = player.get_property::<OwnedValue>("Metadata").await
-        && let Value::Dict(dict) = &*metadata
+    if let Ok(metadata) = player.get_property::<OwnedVariant>("Metadata").await
+        && let Variant::Dict(dict) = &*metadata
     {
-        let mut fields: HashMap<String, Value<'_>> = HashMap::new();
+        let mut fields: HashMap<String, Variant<'_>> = HashMap::new();
         for (key, value) in dict.iter() {
             if let Some(key) = text(key) {
-                fields.insert(key, value.try_clone().unwrap_or(Value::Bool(false)));
+                fields.insert(key, value.try_clone().unwrap_or(Variant::Bool(false)));
             }
         }
         let get = |key: &str| fields.get(key).and_then(text);
@@ -230,11 +230,11 @@ pub async fn handle_request(conn: &Connection, body: &Json, sink: &Sink) {
 
 /// `SetPosition` takes the current track id and an absolute position in microseconds.
 async fn set_position(player: &Proxy<'_>, position_ms: i64) {
-    let Ok(metadata) = player.get_property::<OwnedValue>("Metadata").await else { return };
-    let Value::Dict(dict) = &*metadata else { return };
+    let Ok(metadata) = player.get_property::<OwnedVariant>("Metadata").await else { return };
+    let Variant::Dict(dict) = &*metadata else { return };
     let track = dict.iter().find(|(key, _)| text(key).as_deref() == Some("mpris:trackid")).and_then(|(_, v)| text(v));
     if let Some(track) = track
-        && let Ok(path) = zbus::zvariant::ObjectPath::try_from(track.as_str())
+        && let Ok(path) = zbus::ObjectPath::try_from(track.as_str())
     {
         let _ = player.call_method("SetPosition", &(path, position_ms.max(0).saturating_mul(1000))).await;
     }
@@ -242,8 +242,8 @@ async fn set_position(player: &Proxy<'_>, position_ms: i64) {
 
 /// The player's own `mpris:artUrl` right now.
 async fn current_art_url(player: &Proxy<'_>) -> Option<String> {
-    let metadata = player.get_property::<OwnedValue>("Metadata").await.ok()?;
-    let Value::Dict(dict) = &*metadata else { return None };
+    let metadata = player.get_property::<OwnedVariant>("Metadata").await.ok()?;
+    let Variant::Dict(dict) = &*metadata else { return None };
     dict.iter().find(|(key, _)| text(key).as_deref() == Some("mpris:artUrl")).and_then(|(_, v)| text(v))
 }
 
@@ -291,19 +291,19 @@ pub async fn watch(conn: Connection, on_packet: impl Fn(NetworkPacket) + Send + 
     let owners = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface("org.freedesktop.DBus")
-        .and_then(|b| b.member("NameOwnerChanged"))
-        .and_then(|b| b.arg0ns("org.mpris.MediaPlayer2"))
-        .map(zbus::match_rule::Builder::build);
+        .member("NameOwnerChanged")
+        .arg0ns("org.mpris.MediaPlayer2")
+        .build();
     let changes = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface("org.freedesktop.DBus.Properties")
-        .and_then(|b| b.member("PropertiesChanged"))
-        .and_then(|b| b.path(PATH))
-        .map(zbus::match_rule::Builder::build);
+        .member("PropertiesChanged")
+        .path(PATH)
+        .build();
     let (Ok(owners), Ok(changes)) = (owners, changes) else { return };
     let (Ok(owners), Ok(changes)) = (
-        MessageStream::for_match_rule(owners, &conn, Some(64)).await,
-        MessageStream::for_match_rule(changes, &conn, Some(256)).await,
+        MessageStream::for_match_rule(owners, &conn, NonZeroUsize::new(64)).await,
+        MessageStream::for_match_rule(changes, &conn, NonZeroUsize::new(256)).await,
     ) else {
         return;
     };
@@ -331,10 +331,10 @@ mod tests {
 
     #[test]
     fn metadata_values_are_read_like_kde_connect() {
-        let artists = Value::from(vec!["A", "B"]);
+        let artists = Variant::from(vec!["A", "B"]);
         assert_eq!(text(&artists).as_deref(), Some("A, B"));
-        assert_eq!(number(&Value::U64(180_000_000)), Some(180_000_000));
-        assert_eq!(number(&Value::Value(Box::new(Value::I64(5)))), Some(5));
+        assert_eq!(number(&Variant::U64(180_000_000)), Some(180_000_000));
+        assert_eq!(number(&Variant::Variant(Box::new(Variant::I64(5)))), Some(5));
         let list = list_packet(&["VLC".into()]);
         assert_eq!(list.body["playerList"][0], "VLC");
         assert_eq!(list.body["supportAlbumArtPayload"], true);

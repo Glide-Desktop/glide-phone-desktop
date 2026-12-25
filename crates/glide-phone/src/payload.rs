@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -21,6 +23,7 @@ pub const MAX_PAYLOAD_PORT: u16 = 1764;
 pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKES: usize = 32;
 
 /// A listening payload slot; drop it to give the port back.
 pub struct PayloadListener {
@@ -50,18 +53,25 @@ impl PayloadListener {
 
     /// Waits for the receiver and streams `size` bytes of `source`; true when all were sent.
     pub async fn serve(self, mut source: impl AsyncRead + Unpin, size: u64, accept_timeout: Duration) -> bool {
-        // Anyone on the network can connect first; keep accepting until the pinned receiver
-        // completes the TLS handshake, so a stranger can't take the slot.
+        // Anyone on the network can connect first, or connect and say nothing: handshakes run
+        // side by side until the pinned receiver completes one, so a stranger can't take the slot.
         let deadline = tokio::time::Instant::now() + accept_timeout;
+        let mut handshakes = FuturesUnordered::new();
         let mut tls = loop {
-            let Ok(Ok((stream, _))) = tokio::time::timeout_at(deadline, self.listener.accept()).await else {
-                return false;
-            };
-            let handshake = deadline.min(tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
-            if let Ok(Ok(tls)) = tokio::time::timeout_at(handshake, self.acceptor.accept(stream)).await {
-                break tls;
+            tokio::select! {
+                accepted = self.listener.accept(), if handshakes.len() < MAX_HANDSHAKES => {
+                    let Ok((stream, _)) = accepted else { return false };
+                    handshakes.push(tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)));
+                }
+                Some(done) = handshakes.next(), if !handshakes.is_empty() => {
+                    if let Ok(Ok(tls)) = done {
+                        break tls;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => return false,
             }
         };
+        drop(handshakes);
         drop(self.listener);
         let mut sent = 0u64;
         let mut chunk = vec![0u8; 64 * 1024];

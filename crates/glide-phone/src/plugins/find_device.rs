@@ -23,7 +23,7 @@ pub fn handle_find_this_device(device_name: &str) -> AlarmHandle {
     if let Ok(handle_rt) = tokio::runtime::Handle::try_current() {
         let alarm = handle.clone();
         handle_rt.spawn(async move {
-            let Ok(shown) = glide_sdk::system::notify(notification).await else {
+            let Ok(shown) = crate::plugins::notify(notification).await else {
                 return;
             };
             let mut events = glide_sdk::system::notification_events();
