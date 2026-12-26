@@ -2,7 +2,7 @@
 //! phones find it on networks that drop UDP broadcasts. A phone that resolves it sends its
 //! identity to our UDP port, and the link then opens exactly as after a broadcast.
 
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 
 use crate::protocol::identity::IdentityBody;
 
@@ -20,6 +20,9 @@ impl Drop for Announcement {
 #[must_use]
 pub fn announce(identity: &IdentityBody, port: u16) -> Option<Announcement> {
     let started = ServiceDaemon::new().and_then(|daemon| {
+        daemon.set_ip_check_interval(60)?;
+        daemon.disable_interface(IfKind::IPv6)?;
+        daemon.set_multicast_loop_v4(false)?;
         daemon.register(service_info(identity, port)?)?;
         Ok(daemon)
     });

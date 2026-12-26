@@ -16,10 +16,65 @@ use crate::crypto::tls::{make_client_config, make_server_config};
 use crate::discovery::udp::{DiscoveredPeer, broadcast_identity, receive_discovery_packet, send_direct_discovery};
 use crate::protocol::identity::{IdentityBody, MAX_TCP_PORT, MIN_TCP_PORT, PROTOCOL_VERSION};
 use crate::protocol::packet::{NetworkPacket, PACKET_TYPE_IDENTITY};
-use crate::state::PhoneManager;
+use crate::state::{DiscoveryNeeds, PhoneManager};
 
 const MAX_PRE_TLS_IDENTITY_BYTES: usize = 8192;
 const HANDSHAKE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+const ANNOUNCE_EVERY: tokio::time::Duration = tokio::time::Duration::from_secs(15);
+const ANNOUNCE_AT_LEAST_EVERY: tokio::time::Duration = tokio::time::Duration::from_mins(5);
+const NETWORK_SETTLES: tokio::time::Duration = tokio::time::Duration::from_secs(1);
+
+struct Schedule {
+    due: tokio::time::Instant,
+    pause: tokio::time::Duration,
+    away: std::collections::HashSet<String>,
+    searching: bool,
+}
+
+impl Schedule {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self { due: now, pause: ANNOUNCE_EVERY, away: std::collections::HashSet::new(), searching: false }
+    }
+
+    fn is_due(&mut self, needs: &DiscoveryNeeds, now: tokio::time::Instant) -> bool {
+        if needs.searching && !self.searching {
+            (self.due, self.pause) = (now, ANNOUNCE_EVERY);
+        } else if !needs.away.is_subset(&self.away) {
+            (self.due, self.pause) = (self.due.min(now + ANNOUNCE_EVERY), ANNOUNCE_EVERY);
+        }
+        self.away.clone_from(&needs.away);
+        self.searching = needs.searching;
+        now >= self.due
+    }
+
+    fn announced(&mut self, searching: bool, now: tokio::time::Instant) {
+        self.due = now + self.pause;
+        self.pause = if searching { ANNOUNCE_EVERY } else { (self.pause * 2).min(ANNOUNCE_AT_LEAST_EVERY) };
+    }
+
+    fn restart(&mut self) {
+        (self.due, self.pause) = (tokio::time::Instant::now() + NETWORK_SETTLES, ANNOUNCE_EVERY);
+    }
+}
+
+fn tune(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4),
+        (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 120_000),
+    ] {
+        let value: libc::c_int = value;
+        let size = std::mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: `fd` stays open while `stream` is borrowed, and each option reads one `c_int` of the given size.
+        if unsafe { libc::setsockopt(fd, level, option, (&raw const value).cast(), size) } != 0 {
+            tracing::debug!(option, err = %std::io::Error::last_os_error(), "a phone connection option was refused");
+        }
+    }
+}
 
 const INCOMING_CAPABILITIES: [&str; 29] = [
     "kdeconnect.battery",
@@ -168,43 +223,77 @@ impl PhoneService {
             let mgr = self.manager.lock().await;
             (mgr.config.device_id.clone(), mgr.config.device_name.clone())
         };
-        let identity = self.local_identity(device_id.clone(), device_name);
-        // Withdrawn when discovery stops (this function returns).
-        let _mdns = crate::discovery::mdns::announce(&identity, self.tcp_port);
+        let identity = self.local_identity(device_id, device_name);
+        tokio::select! {
+            () = self.announce(&udp_socket, &identity, &custom_ips) => Ok(()),
+            received = self.receive(&udp_socket, &identity) => received,
+        }
+    }
 
-        let socket_send = udp_socket.clone();
-        let id_clone = identity.clone();
-        let ips = custom_ips;
-        let mgr_broadcast = self.manager.clone();
-        tokio::spawn(async move {
-            if let Err(err) = broadcast_identity(&socket_send, &id_clone, &ips).await {
-                tracing::warn!(%err, "phone discovery broadcast failed");
+    // Keep announcing while any paired phone is away (not only when none is
+    // connected), and also straight to where each one was last seen: routers often
+    // drop broadcasts, and a unicast identity makes the phone dial back.
+    async fn announce(&self, socket: &UdpSocket, identity: &IdentityBody, custom_ips: &[IpAddr]) {
+        let (notify, mut network) = {
+            let mgr = self.manager.lock().await;
+            (mgr.notify.clone(), mgr.network.subscribe())
+        };
+        let mut mdns = None;
+        let mut schedule = Schedule::new(tokio::time::Instant::now());
+        loop {
+            let changed = notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let needs = {
+                let mut mgr = self.manager.lock().await;
+                mgr.expire_pairings();
+                mgr.expire_discovered(tokio::time::Duration::from_mins(1));
+                mgr.discovery_needs()
+            };
+            if !needs.visible {
+                mdns = None;
             }
-            loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
-                // Keep announcing while any paired phone is away (not only when none is
-                // connected), and also straight to where each one was last seen: routers often
-                // drop broadcasts, and a unicast identity makes the phone dial back.
-                let (has_connected, missing) = {
-                    let mut mgr = mgr_broadcast.lock().await;
-                    mgr.expire_pairings();
-                    mgr.expire_discovered(tokio::time::Duration::from_mins(1));
-                    (mgr.has_any_connection(), mgr.away_paired_addresses())
-                };
-                if (!has_connected || !missing.is_empty())
-                    && let Err(err) = broadcast_identity(&socket_send, &id_clone, &ips).await
-                {
+            let looking = needs.searching || !needs.away.is_empty();
+            let hidden = needs.visible && mdns.is_none();
+            if schedule.is_due(&needs, tokio::time::Instant::now()) && (looking || hidden) {
+                if hidden {
+                    mdns = crate::discovery::mdns::announce(identity, self.tcp_port);
+                }
+                if looking && let Err(err) = broadcast_identity(socket, identity, custom_ips).await {
                     tracing::warn!(%err, "phone discovery broadcast failed");
                 }
-                for ip in missing {
-                    let _ = send_direct_discovery(&socket_send, &id_clone, ip).await;
+                for ip in needs.addresses {
+                    let _ = send_direct_discovery(socket, identity, ip).await;
                 }
+                schedule.announced(needs.searching, tokio::time::Instant::now());
             }
-        });
+            let mut wake = (looking || (needs.visible && mdns.is_none())).then_some(schedule.due);
+            if needs.expiring || needs.searching {
+                let soon = tokio::time::Instant::now() + ANNOUNCE_EVERY;
+                wake = Some(wake.map_or(soon, |due| due.min(soon)));
+            }
+            tokio::select! {
+                () = changed => {}
+                Ok(()) = network.changed() => {
+                    mdns = None;
+                    schedule.restart();
+                }
+                () = async {
+                    match wake {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    }
 
+    async fn receive(
+        &self, udp_socket: &UdpSocket, identity: &IdentityBody,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
             if let Some(DiscoveredPeer { identity: peer_id, addr }) =
-                receive_discovery_packet(&udp_socket, &device_id).await?
+                receive_discovery_packet(udp_socket, &identity.device_id).await?
             {
                 if !announces_usable_port(peer_id.tcp_port) {
                     tracing::debug!(%addr, port = ?peer_id.tcp_port, "ignoring a discovery packet with a foreign port");
@@ -214,11 +303,11 @@ impl PhoneService {
                 let known =
                     mgr.register_discovered(peer_id.device_id.clone(), &peer_id.device_name, peer_id.device_type);
 
-                if !known || mgr.is_connected(&peer_id.device_id) || mgr.is_connecting(&peer_id.device_id) {
+                if !known || !mgr.answers_announcement(&peer_id.device_id, peer_id.glide_protocol.is_some()) {
                     continue;
                 }
 
-                if let Some(port) = peer_id.tcp_port {
+                if let Some(port) = peer_id.tcp_port.filter(|_| !mgr.is_connected(&peer_id.device_id)) {
                     mgr.mark_connecting(&peer_id.device_id);
                     drop(mgr);
                     let self_clone = self.clone_service();
@@ -232,7 +321,7 @@ impl PhoneService {
                     });
                 } else {
                     drop(mgr);
-                    if let Err(err) = send_direct_discovery(&udp_socket, &identity, addr.ip()).await {
+                    if let Err(err) = send_direct_discovery(udp_socket, identity, addr.ip()).await {
                         tracing::warn!(%addr, %err, "phone discovery reply failed");
                     }
                 }
@@ -249,6 +338,7 @@ impl PhoneService {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let connect_addr = SocketAddr::new(peer_addr.ip(), tcp_port);
         let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(connect_addr)).await??;
+        tune(&stream);
 
         let (cert, allowed_fingerprint, conn_pkt) = {
             let mgr = self.manager.lock().await;
@@ -284,6 +374,7 @@ impl PhoneService {
         // Strangers can open connections and say nothing; only so many may wait at a time.
         static HANDSHAKES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
         let handshake = HANDSHAKES.try_acquire()?;
+        tune(&stream);
         let line = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_plaintext_line(&mut stream)).await??;
         let pre_tls_pkt = NetworkPacket::parse(&line)?;
         if pre_tls_pkt.packet_type != PACKET_TYPE_IDENTITY {

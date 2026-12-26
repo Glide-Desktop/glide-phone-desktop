@@ -2,7 +2,7 @@
 //! `MprisControl` on the desktop): the player list, now-playing state, controls, volume,
 //! loop/shuffle, seeking and album art, all through MPRIS on the session bus.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
@@ -20,6 +20,7 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const ROOT: &str = "org.mpris.MediaPlayer2";
 const MAX_ART_BYTES: u64 = 8 * 1024 * 1024;
+const BURST: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Default)]
 struct Players {
@@ -135,30 +136,36 @@ fn number(value: &Variant<'_>) -> Option<i64> {
 /// The now-playing packet for `name` (`MprisControlPlugin::sendPlayerStatus`).
 pub async fn state_packet(conn: &Connection, name: &str) -> Option<NetworkPacket> {
     let bus = bus_of(conn, name).await?;
-    let player = proxy(conn, &bus, PLAYER).await.ok()?;
+    let reply = conn
+        .call_method(Some(bus.as_str()), PATH, Some("org.freedesktop.DBus.Properties"), "GetAll", &(PLAYER,))
+        .await
+        .ok()?;
+    let player: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
+    let is = |property: &str| match player.get(property).map(|value| &**value) {
+        Some(Variant::Bool(value)) => Some(*value),
+        _ => None,
+    };
+    let string = |property: &str| player.get(property).and_then(|value| text(value));
     let mut body = Map::new();
     body.insert("player".into(), json!(name));
-    if let Ok(metadata) = player.get_property::<OwnedVariant>("Metadata").await
-        && let Variant::Dict(dict) = &*metadata
-    {
-        let mut fields: HashMap<String, Variant<'_>> = HashMap::new();
+    if let Some(Variant::Dict(dict)) = player.get("Metadata").map(|value| &**value) {
+        let mut fields: HashMap<String, &Variant<'_>> = HashMap::new();
         for (key, value) in dict.iter() {
             if let Some(key) = text(key) {
-                fields.insert(key, value.try_clone().unwrap_or(Variant::Bool(false)));
+                fields.insert(key, value);
             }
         }
-        let get = |key: &str| fields.get(key).and_then(text);
+        let get = |key: &str| fields.get(key).and_then(|value| text(value));
         body.insert("title".into(), json!(get("xesam:title").unwrap_or_default()));
         body.insert("artist".into(), json!(get("xesam:artist").unwrap_or_default()));
         body.insert("album".into(), json!(get("xesam:album").unwrap_or_default()));
         body.insert("url".into(), json!(get("xesam:url").unwrap_or_default()));
         body.insert("albumArtUrl".into(), json!(get("mpris:artUrl").unwrap_or_default()));
-        let length = fields.get("mpris:length").and_then(number).unwrap_or(-1);
+        let length = fields.get("mpris:length").and_then(|value| number(value)).unwrap_or(-1);
         body.insert("length".into(), json!(if length > 0 { length / 1000 } else { -1 }));
     }
-    let status = player.get_property::<String>("PlaybackStatus").await.unwrap_or_default();
-    body.insert("isPlaying".into(), json!(status == "Playing"));
-    if let Ok(position) = player.get_property::<i64>("Position").await {
+    body.insert("isPlaying".into(), json!(string("PlaybackStatus").as_deref() == Some("Playing")));
+    if let Some(position) = player.get("Position").and_then(|value| number(value)) {
         body.insert("pos".into(), json!(position / 1000));
     }
     for (property, key) in [
@@ -168,14 +175,17 @@ pub async fn state_packet(conn: &Connection, name: &str) -> Option<NetworkPacket
         ("CanGoPrevious", "canGoPrevious"),
         ("CanSeek", "canSeek"),
     ] {
-        body.insert(key.into(), json!(player.get_property::<bool>(property).await.unwrap_or(false)));
+        body.insert(key.into(), json!(is(property).unwrap_or(false)));
     }
-    let volume = player.get_property::<f64>("Volume").await.map_or(-1, |v| (v * 100.0).round() as i64);
+    let volume = match player.get("Volume").map(|value| &**value) {
+        Some(Variant::F64(volume)) => (volume * 100.0).round() as i64,
+        _ => -1,
+    };
     body.insert("volume".into(), json!(volume));
-    if let Ok(loop_status) = player.get_property::<String>("LoopStatus").await {
+    if let Some(loop_status) = string("LoopStatus") {
         body.insert("loopStatus".into(), json!(loop_status));
     }
-    if let Ok(shuffle) = player.get_property::<bool>("Shuffle").await {
+    if let Some(shuffle) = is("Shuffle") {
         body.insert("shuffle".into(), json!(shuffle));
     }
     Some(NetworkPacket::new(PACKET_TYPE_MPRIS, Json::Object(body)))
@@ -287,7 +297,7 @@ async fn send_album_art(name: &str, url: &str, sink: &Sink) {
 }
 
 /// Follows players appearing, leaving and changing; `on_packet` gets what to send.
-pub async fn watch(conn: Connection, on_packet: impl Fn(NetworkPacket) + Send + Sync + 'static) {
+pub async fn watch(conn: Connection, on_packet: impl Fn(NetworkPacket)) {
     let owners = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface("org.freedesktop.DBus")
@@ -300,27 +310,47 @@ pub async fn watch(conn: Connection, on_packet: impl Fn(NetworkPacket) + Send + 
         .member("PropertiesChanged")
         .path(PATH)
         .build();
-    let (Ok(owners), Ok(changes)) = (owners, changes) else { return };
-    let (Ok(owners), Ok(changes)) = (
+    let seeks = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(PLAYER)
+        .member("Seeked")
+        .path(PATH)
+        .build();
+    let (Ok(owners), Ok(changes), Ok(seeks)) = (owners, changes, seeks) else { return };
+    let (Ok(owners), Ok(changes), Ok(seeks)) = (
         MessageStream::for_match_rule(owners, &conn, NonZeroUsize::new(64)).await,
         MessageStream::for_match_rule(changes, &conn, NonZeroUsize::new(256)).await,
+        MessageStream::for_match_rule(seeks, &conn, NonZeroUsize::new(64)).await,
     ) else {
         return;
     };
     refresh(&conn).await;
+    let changes = futures_util::stream::select(changes, seeks);
     let mut events = futures_util::stream::select(owners.map(|m| (true, m)), changes.map(|m| (false, m)));
-    while let Some((owner_change, message)) = events.next().await {
-        let Ok(message) = message else { continue };
-        if owner_change {
-            on_packet(list_packet(&refresh(&conn).await));
-            continue;
+    while let Some(first) = events.next().await {
+        let mut burst = vec![first];
+        let settled = tokio::time::sleep(BURST);
+        tokio::pin!(settled);
+        loop {
+            tokio::select! {
+                () = &mut settled => break,
+                Some(event) = events.next() => burst.push(event),
+            }
         }
-        let sender = message.header().sender().map(ToString::to_string);
-        if let Some(sender) = sender
-            && let Some(name) = name_of_owner(&conn, &sender).await
-            && let Some(packet) = state_packet(&conn, &name).await
-        {
-            on_packet(packet);
+        if burst.iter().any(|(owner_change, message)| *owner_change && message.is_ok()) {
+            on_packet(list_packet(&refresh(&conn).await));
+        }
+        let players: BTreeSet<String> = burst
+            .iter()
+            .filter(|(owner_change, _)| !owner_change)
+            .filter_map(|(_, message)| Some(message.as_ref().ok()?.header().sender()?.to_string()))
+            .collect();
+        for sender in players {
+            if let Some(name) = name_of_owner(&conn, &sender).await
+                && let Some(packet) = state_packet(&conn, &name).await
+            {
+                on_packet(packet);
+            }
         }
     }
 }

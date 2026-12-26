@@ -159,3 +159,23 @@ fn an_app_icon_is_looked_up_once_per_app_and_a_miss_is_remembered_too() {
     assert_eq!(remembered(&cache, &"third".to_string(), 2, || find(Some(3))), Some(3));
     assert_eq!(cache.lock().unwrap().len(), 1, "a full cache starts over instead of growing");
 }
+
+#[test]
+fn notifications_with_hidden_contents_are_shown_one_by_one() {
+    let (mut active, mut seen) = (HashMap::new(), HashMap::new());
+    let mut take = |id: &str, body: serde_json::Value| {
+        let mut body = body;
+        body["id"] = id.into();
+        body["appName"] = "Signal".into();
+        let packet = NetworkPacket::new(crate::protocol::packet::PACKET_TYPE_NOTIFICATION, body);
+        handle_notification_packet_with_history("Pixel", &packet, &mut active, &mut seen).unwrap().is_some()
+    };
+    assert!(take("chat-1", json!({ "time": "1000" })), "only the app is known");
+    assert!(take("chat-2", json!({ "time": "1000" })), "another one of the same app is not a copy");
+    assert!(!take("chat-1", json!({ "time": "1000" })), "sent again on connect");
+    assert!(take("chat-1", json!({ "time": "2000" })), "posted anew");
+    assert!(!take("chat-3", json!({ "title": "", "text": "", "ticker": "" })), "nothing to show");
+    assert!(take("chat-3", json!({ "title": "Мама", "text": "Привіт" })));
+    assert_eq!(active.len(), 3);
+    assert_eq!(active["chat-1"].title, "");
+}

@@ -11,7 +11,7 @@ pub(super) fn control_group<'a>(
 ) -> Element<'a, Message> {
     use glide_sdk::iced::widget::mouse_area;
     let paint = shell.paint();
-    let pad = mouse_area(
+    let mut pad = mouse_area(
         container(
             column![
                 text(shell.t("Сенсорна панель телефону", "Phone touchpad"), TextStyle::CALL),
@@ -35,8 +35,10 @@ pub(super) fn control_group<'a>(
     .on_press(Message::Panel(PanelMessage::PadPress))
     .on_release(Message::Panel(PanelMessage::PadRelease))
     .on_right_press(Message::Panel(PanelMessage::PadRight))
-    .on_move(|point| Message::Panel(PanelMessage::PadMove(point)))
     .on_scroll(|delta| Message::Panel(PanelMessage::PadScroll(delta)));
+    if panels.pad_down {
+        pad = pad.on_move(|point| Message::Panel(PanelMessage::PadMove(point)));
+    }
     let key = |label: &'a str, code: u64| {
         widget::compact_button(paint, label, Tone::Neutral, Some(Message::Panel(PanelMessage::Special(code))))
     };

@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use futures_util::StreamExt as _;
 use serde_json::json;
+use tokio::sync::Notify;
 
 use crate::i18n::{Key, naming, t};
 use crate::protocol::packet::{NetworkPacket, PACKET_TYPE_FINDMYPHONE_REQUEST};
@@ -11,8 +14,8 @@ pub fn create_ring_packet() -> NetworkPacket {
 }
 
 #[must_use]
-pub fn handle_find_this_device(device_name: &str) -> AlarmHandle {
-    let handle = start_alarm_loop();
+pub fn handle_find_this_device(device_name: &str, ended: Arc<Notify>) -> AlarmHandle {
+    let handle = start_alarm_loop(ended);
 
     let notification = glide_sdk::system::Notification::new("glide-phone", naming(Key::Finding, device_name))
         .body(t(Key::FindingHint))

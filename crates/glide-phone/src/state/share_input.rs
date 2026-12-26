@@ -102,7 +102,7 @@ impl PhoneManager {
     /// Something happened at the strip: forward it to the phone that has the cursor.
     pub fn on_captured(&mut self, event: &Captured) {
         if matches!(event, Captured::Closed) {
-            self.share_input.target = None;
+            self.leave_phone();
             self.share_input.capture = None;
             self.refresh_share_input();
             return;
@@ -128,7 +128,7 @@ impl PhoneManager {
             self.share_input.target = Some(target);
         }
         if matches!(event, Captured::TakenBack) {
-            self.share_input.target = None;
+            self.leave_phone();
             return;
         }
         let Some(target) = self.share_input.target.clone() else { return };
@@ -142,7 +142,7 @@ impl PhoneManager {
         if self.share_input.target.as_deref() != Some(device_id) {
             return;
         }
-        self.share_input.target = None;
+        self.leave_phone();
         let key = if matches!(self.share_input.edge, Some(Edge::Left | Edge::Right)) {
             "releaseDeltay"
         } else {
@@ -155,9 +155,17 @@ impl PhoneManager {
         }
     }
 
+    fn leave_phone(&mut self) -> bool {
+        let Some(target) = self.share_input.target.take() else { return false };
+        if let Some(release) = self.share_input.translator.finish() {
+            self.send_to_device(&target, release);
+        }
+        true
+    }
+
     /// Hands the cursor back to this computer if a phone has it.
     pub(super) fn end_share_input(&mut self) {
-        if self.share_input.target.take().is_some()
+        if self.leave_phone()
             && let Some(capture) = &self.share_input.capture
         {
             capture.release(0);

@@ -36,7 +36,7 @@ impl BatteryPayload {
 /// Sends this computer's battery to the phones whenever it changes (KDE Connect's battery
 /// plugin reports every change, not only on connect).
 pub async fn watch(on_packet: impl Fn(NetworkPacket) + Send + 'static) {
-    let mut last: Option<serde_json::Value> = None;
+    let mut last = local_battery_packet().map(|packet| packet.body);
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         let Some(packet) = local_battery_packet() else { continue };

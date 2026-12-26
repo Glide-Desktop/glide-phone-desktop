@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use super::announces_usable_port;
 use super::payload::{create_unique, save_stream_into};
-use super::session::send_heartbeat;
+use super::session::{Heartbeats, heartbeats, send_heartbeat};
 use crate::link::framed::PacketStream;
 use crate::protocol::identity::{MAX_TCP_PORT, MIN_TCP_PORT};
 
@@ -11,14 +11,25 @@ async fn heartbeat_sends_a_packet_and_rejects_stale_connections() {
     let (sender, receiver) = tokio::io::duplex(1024);
     let mut sender = PacketStream::new(sender);
     let mut receiver = PacketStream::new(receiver);
-    send_heartbeat(&mut sender, tokio::time::Instant::now()).await.unwrap();
+    let silence = tokio::time::Duration::from_secs(30);
+    send_heartbeat(&mut sender, tokio::time::Instant::now(), silence).await.unwrap();
     assert_eq!(
         receiver.next_packet().await.unwrap().unwrap().packet_type,
         crate::protocol::packet::PACKET_TYPE_HEARTBEAT
     );
-    assert!(
-        send_heartbeat(&mut sender, tokio::time::Instant::now() - tokio::time::Duration::from_secs(30)).await.is_err()
-    );
+    assert!(send_heartbeat(&mut sender, tokio::time::Instant::now() - silence, silence).await.is_err());
+}
+
+#[test]
+fn only_phones_that_wait_longer_get_rare_heartbeats() {
+    let seconds = |every, silence| {
+        let seconds = tokio::time::Duration::from_secs;
+        Some(Heartbeats { every: seconds(every), silence: seconds(silence) })
+    };
+    assert_eq!(heartbeats(None), None, "KDE Connect knows no heartbeat");
+    assert_eq!(heartbeats(Some(1)), None);
+    assert_eq!(heartbeats(Some(2)), seconds(10, 30), "an installed phone gives up after 30 s");
+    assert_eq!(heartbeats(Some(3)), seconds(60, 150));
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -97,4 +108,36 @@ async fn a_certificate_other_than_the_paired_one_is_not_admitted() {
     assert!(service.admit(&identity, sender.clone(), stranger.cert_der).await.is_none());
     assert!(!manager.lock().await.is_connected(id));
     assert_eq!(service.admit(&identity, sender, paired.cert_der).await, Some((true, "Pixel".into())));
+}
+
+#[test]
+fn announcements_get_rarer_until_something_changes() {
+    use super::{ANNOUNCE_AT_LEAST_EVERY, ANNOUNCE_EVERY, Schedule};
+    use crate::state::DiscoveryNeeds;
+    let needs = |away: &[&str], searching| DiscoveryNeeds {
+        away: away.iter().map(ToString::to_string).collect(),
+        searching,
+        ..DiscoveryNeeds::default()
+    };
+    let mut now = tokio::time::Instant::now();
+    let mut schedule = Schedule::new(now);
+    let mut pauses = Vec::new();
+    for _ in 0..7 {
+        assert!(schedule.is_due(&needs(&["a"], false), now));
+        schedule.announced(false, now);
+        assert!(!schedule.is_due(&needs(&["a"], false), now));
+        pauses.push((schedule.due - now).as_secs());
+        now = schedule.due;
+    }
+    assert_eq!(pauses, [15, 30, 60, 120, 240, 300, 300]);
+    assert!(schedule.is_due(&needs(&["a"], false), now));
+    schedule.announced(false, now);
+    assert_eq!(schedule.due - now, ANNOUNCE_AT_LEAST_EVERY);
+    assert!(!schedule.is_due(&needs(&["a", "b"], false), now), "no storm from a link that flaps");
+    assert_eq!(schedule.due - now, ANNOUNCE_EVERY, "but another phone went away");
+    assert!(schedule.is_due(&needs(&["a", "b"], true), now), "the window looks for phones at once");
+    schedule.announced(true, now);
+    now = schedule.due;
+    schedule.announced(true, now);
+    assert_eq!(schedule.due - now, ANNOUNCE_EVERY, "and keeps looking");
 }

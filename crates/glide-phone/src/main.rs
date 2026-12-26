@@ -5,6 +5,7 @@ use glide_phone::config::PhoneConfig;
 use glide_phone::daemon::start_dbus_service;
 use glide_phone::discovery::bind_discovery_socket;
 use glide_phone::service::PhoneService;
+use glide_phone::state::run_while;
 use glide_phone::ui::{PhoneApp, set_global_manager};
 
 fn is_daemon_running() -> bool {
@@ -54,14 +55,25 @@ async fn accept_connections(service: Arc<PhoneService>, listener: tokio::net::Tc
     }
 }
 
+const DISCOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn discover(service: Arc<PhoneService>) {
-    match bind_discovery_socket().await {
-        Ok(udp_socket) => {
-            if let Err(err) = service.run_discovery(Arc::new(udp_socket), Vec::new()).await {
-                tracing::error!(%err, "phone discovery stopped");
+    let mut refused = false;
+    loop {
+        match bind_discovery_socket().await {
+            Ok(udp_socket) => {
+                refused = false;
+                if let Err(err) = service.run_discovery(Arc::new(udp_socket), Vec::new()).await {
+                    tracing::error!(%err, "phone discovery stopped; trying again");
+                }
             }
+            Err(err) if !refused => {
+                refused = true;
+                tracing::error!(%err, "phone discovery socket failed; trying again until it is free");
+            }
+            Err(_) => {}
         }
-        Err(err) => tracing::error!(%err, "phone discovery socket failed"),
+        tokio::time::sleep(DISCOVERY_RETRY).await;
     }
 }
 
@@ -142,7 +154,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// Follows this computer's state that phones mirror: media players and the clipboard.
 fn start_watchers(rt: &tokio::runtime::Runtime, manager: &Arc<tokio::sync::Mutex<glide_phone::PhoneManager>>) {
     glide_phone::plugins::enable_popups();
-    rt.block_on(async { manager.lock().await.enable_remote_input() });
+    let network = rt.block_on(async {
+        let mut manager = manager.lock().await;
+        manager.enable_remote_input();
+        manager.network.clone()
+    });
     let manager = manager.clone();
     let _guard = rt.enter();
     rt.spawn(glide_phone::plugins::remote_media::run_exports(manager.clone(), None));
@@ -168,48 +184,60 @@ fn start_watchers(rt: &tokio::runtime::Runtime, manager: &Arc<tokio::sync::Mutex
     });
     // New screenshots taken here go to the phones (when the user turned that on).
     if let Some(pictures) = glide_phone::plugins::screenshots::pictures_dir() {
-        let (asked, shots_manager) = (manager.clone(), manager.clone());
-        rt.spawn(glide_phone::plugins::screenshots::watch(
-            pictures,
-            std::time::Duration::from_secs(2),
-            async move || asked.lock().await.send_screenshots(),
-            move |path| {
+        let shots_manager = manager.clone();
+        rt.spawn(run_while(
+            manager.clone(),
+            |mgr| mgr.send_screenshots() && mgr.has_paired_connection(),
+            move || {
                 let manager = shots_manager.clone();
-                tokio::spawn(async move { manager.lock().await.screenshot_taken(&path) });
+                glide_phone::plugins::screenshots::watch(pictures.clone(), move |path| {
+                    let manager = manager.clone();
+                    tokio::spawn(async move { manager.lock().await.screenshot_taken(&path) });
+                })
             },
         ));
     }
-    let battery_manager = manager.clone();
-    rt.spawn(glide_phone::plugins::battery::watch(move |packet| {
-        let manager = battery_manager.clone();
-        tokio::spawn(async move { manager.lock().await.broadcast(&packet) });
-    }));
-    let volume_manager = manager.clone();
-    rt.spawn(glide_phone::plugins::systemvolume::watch(move |packet| {
-        let manager = volume_manager.clone();
-        tokio::spawn(async move { manager.lock().await.broadcast(&packet) });
-    }));
-    let players_manager = manager.clone();
-    rt.spawn(async move {
-        if let Some(conn) = glide_phone::plugins::mpris::session().await {
-            glide_phone::plugins::mpris::watch(conn, move |packet| {
-                let manager = players_manager.clone();
+    let mirror_manager = manager.clone();
+    rt.spawn(run_while(manager.clone(), glide_phone::PhoneManager::has_paired_connection, move || {
+        let broadcast = {
+            let manager = mirror_manager.clone();
+            move |packet| {
+                let manager = manager.clone();
                 tokio::spawn(async move { manager.lock().await.broadcast(&packet) });
-            })
-            .await;
-        }
-    });
-    glide_phone::plugins::clipboard::watch(move |clip| {
-        let manager = manager.clone();
-        tokio::spawn(async move {
-            match clip {
-                glide_phone::plugins::clipboard::LocalClip::Text(text) => {
-                    manager.lock().await.local_clipboard_changed(text);
-                }
-                glide_phone::plugins::clipboard::LocalClip::Image(mime, bytes) => {
-                    manager.lock().await.local_clipboard_image(mime, bytes);
-                }
             }
-        });
-    });
+        };
+        let players = broadcast.clone();
+        async move {
+            tokio::join!(
+                glide_phone::plugins::battery::watch(broadcast.clone()),
+                glide_phone::plugins::systemvolume::watch(broadcast),
+                async {
+                    if let Some(conn) = glide_phone::plugins::mpris::session().await {
+                        glide_phone::plugins::mpris::watch(conn, players).await;
+                    }
+                },
+            )
+        }
+    }));
+    rt.spawn(glide_phone::discovery::network::watch(network));
+    let clip_manager = manager.clone();
+    rt.spawn(run_while(manager, glide_phone::PhoneManager::has_known_phone, move || {
+        let (asked, manager) = (clip_manager.clone(), clip_manager.clone());
+        glide_phone::plugins::clipboard::watch(
+            async move || asked.lock().await.shares_clipboard_images(),
+            move |clip| {
+                let manager = manager.clone();
+                tokio::spawn(async move {
+                    let mut manager = manager.lock().await;
+                    match clip {
+                        glide_phone::plugins::clipboard::LocalClip::Text(text) => manager.local_clipboard_changed(text),
+                        glide_phone::plugins::clipboard::LocalClip::Image(mime, bytes) => {
+                            manager.local_clipboard_image(mime, bytes);
+                        }
+                        glide_phone::plugins::clipboard::LocalClip::UnreadImage => manager.local_clipboard_unread(),
+                    }
+                });
+            },
+        )
+    }));
 }

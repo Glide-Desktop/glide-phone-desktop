@@ -10,13 +10,33 @@ use crate::protocol::packet::{
 };
 use crate::protocol::pair::PairState;
 
+const PROBE: tokio::time::Duration = tokio::time::Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Heartbeats {
+    pub(super) every: tokio::time::Duration,
+    pub(super) silence: tokio::time::Duration,
+}
+
+pub(super) const fn heartbeats(glide_protocol: Option<u32>) -> Option<Heartbeats> {
+    let (every, silence) = match glide_protocol {
+        None | Some(0 | 1) => return None,
+        Some(2) => (10, 30),
+        Some(_) => (60, 150),
+    };
+    Some(Heartbeats {
+        every: tokio::time::Duration::from_secs(every),
+        silence: tokio::time::Duration::from_secs(silence),
+    })
+}
+
 pub(super) async fn send_heartbeat<S>(
-    stream: &mut PacketStream<S>, last_received: tokio::time::Instant,
+    stream: &mut PacketStream<S>, last_received: tokio::time::Instant, silence: tokio::time::Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    if last_received.elapsed() >= tokio::time::Duration::from_secs(30) {
+    if last_received.elapsed() >= silence {
         return Err("phone heartbeat timed out".into());
     }
     let packet = NetworkPacket::new(crate::protocol::packet::PACKET_TYPE_HEARTBEAT, serde_json::json!({}));
@@ -137,16 +157,27 @@ impl PhoneService {
             own_sender.clone(),
         ));
 
-        let heartbeat_supported = peer_identity.glide_protocol.is_some_and(|version| version >= 2);
-        let mut heartbeat = tokio::time::interval(tokio::time::Duration::from_secs(10));
+        let heartbeats = heartbeats(peer_identity.glide_protocol);
+        let Heartbeats { every, silence } = heartbeats.unwrap_or(Heartbeats { every: PROBE, silence: PROBE });
+        let mut heartbeat = tokio::time::interval(every);
+        let mut network = self.manager.lock().await.network.subscribe();
         let mut last_received = tokio::time::Instant::now();
         loop {
             tokio::select! {
-                _ = heartbeat.tick(), if heartbeat_supported => {
+                _ = heartbeat.tick(), if heartbeats.is_some() => {
                     if self.is_paired(&peer_id).await
-                        && let Err(err) = send_heartbeat(&mut packet_stream, last_received).await
+                        && let Err(err) = send_heartbeat(&mut packet_stream, last_received, silence).await
                     {
                         tracing::warn!(%peer_id, %err, "phone heartbeat failed");
+                        break;
+                    }
+                }
+                Ok(()) = network.changed(), if heartbeats.is_some() => {
+                    last_received = tokio::time::Instant::now() - silence.saturating_sub(PROBE);
+                    heartbeat.reset_after(PROBE);
+                    if self.is_paired(&peer_id).await
+                        && send_heartbeat(&mut packet_stream, last_received, silence).await.is_err()
+                    {
                         break;
                     }
                 }

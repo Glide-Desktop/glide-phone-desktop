@@ -5,13 +5,24 @@ use tokio::sync::mpsc::WeakUnboundedSender;
 
 use super::{MAX_KNOWN_DEVICES, PacketSender, PhoneDeviceState, PhoneManager, now_secs, presentable, usable_id};
 use crate::plugins::{
-    battery, clipboard, contacts, mousepad, mpris, phone_volume, runcommand, sftp, sms, systemvolume, wol,
+    battery, clipboard, contacts, mousepad, mpris, phone_volume, runcommand, sftp, sms, systemvolume, telephony, wol,
 };
 use crate::protocol::identity::DeviceType;
 use crate::protocol::packet::NetworkPacket;
 use crate::protocol::pair::PairState;
 
 const CONNECTING_COOLDOWN: Duration = Duration::from_secs(5);
+
+const SEARCH_FOR: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Default)]
+pub struct DiscoveryNeeds {
+    pub away: HashSet<String>,
+    pub addresses: Vec<IpAddr>,
+    pub searching: bool,
+    pub visible: bool,
+    pub expiring: bool,
+}
 
 pub(super) fn remember(devices: &mut HashSet<String>, device_id: &str, accepts: bool) {
     if accepts {
@@ -33,8 +44,55 @@ impl PhoneManager {
     }
 
     #[must_use]
+    pub fn has_paired_connection(&self) -> bool {
+        self.senders.keys().any(|id| self.is_paired(id))
+    }
+
+    #[must_use]
+    pub fn has_known_phone(&self) -> bool {
+        self.has_any_connection() || self.devices.values().any(|device| device.pair_state == PairState::Paired)
+    }
+
+    pub fn search(&mut self) {
+        let started = !self.is_searching();
+        self.search_until = Some(Instant::now() + SEARCH_FOR);
+        if started {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn is_searching(&self) -> bool {
+        self.search_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    #[must_use]
+    pub fn discovery_needs(&self) -> DiscoveryNeeds {
+        let away: HashSet<String> =
+            self.devices.keys().filter(|id| self.is_paired(id) && !self.is_connected(id)).cloned().collect();
+        let searching = self.is_searching();
+        DiscoveryNeeds {
+            addresses: self.away_paired_addresses(),
+            searching,
+            visible: searching || !away.is_empty() || !self.has_paired_connection(),
+            expiring: !self.explicit_pairings.is_empty()
+                || self.devices.keys().any(|id| !self.is_paired(id) && !self.is_connected(id)),
+            away,
+        }
+    }
+
+    #[must_use]
     pub fn is_connecting(&self, device_id: &str) -> bool {
         self.connecting.get(device_id).is_some_and(|since| since.elapsed() < CONNECTING_COOLDOWN)
+    }
+
+    pub fn answers_announcement(&mut self, device_id: &str, glide: bool) -> bool {
+        if self.is_connecting(device_id) || (self.is_connected(device_id) && !glide) {
+            return false;
+        }
+        if self.is_connected(device_id) {
+            self.mark_connecting(device_id);
+        }
+        true
     }
 
     pub fn mark_connecting(&mut self, device_id: &str) {
@@ -58,10 +116,12 @@ impl PhoneManager {
         self.last_discovered.insert(id.clone(), Instant::now());
         let pair_state = if is_paired { PairState::Paired } else { PairState::Unpaired };
 
+        let new = !self.devices.contains_key(&id);
         let entry = self.devices.entry(id.clone()).or_insert_with(|| {
             PhoneDeviceState::new(id, name.clone(), device_type, pair_state, paired_fp.filter(|s| !s.is_empty()))
         });
-        let changed = entry.name != name
+        let changed = new
+            || entry.name != name
             || entry.device_type != device_type
             || (is_paired && entry.pair_state != PairState::Paired);
         entry.name = name;
@@ -108,6 +168,7 @@ impl PhoneManager {
 
     pub fn register_connection(&mut self, device_id: String, sender: PacketSender, peer_fingerprint: Option<String>) {
         self.connecting.remove(&device_id);
+        self.refused_links.remove(&device_id);
         let mut pairing_reset = false;
         if let Some(dev) = self.devices.get_mut(&device_id) {
             dev.connected = true;
@@ -142,7 +203,9 @@ impl PhoneManager {
 
     pub fn remember_address(&mut self, device_id: &str, ip: IpAddr) {
         // ::ffff:a.b.c.d from a dual-stack socket is the plain IPv4 address.
-        self.last_addresses.insert(device_id.to_string(), ip.to_canonical());
+        if self.last_addresses.insert(device_id.to_string(), ip.to_canonical()) != Some(ip.to_canonical()) {
+            self.notify.notify_waiters();
+        }
     }
 
     /// Last addresses of paired phones that are not connected now.
@@ -216,7 +279,7 @@ impl PhoneManager {
         }
         if tokio::runtime::Handle::try_current().is_ok() {
             let id = device_id.to_string();
-            tokio::spawn(async move { sftp::unmount(&id).await });
+            tokio::spawn(async move { tokio::join!(sftp::unmount(&id), telephony::link_lost(&id)) });
         }
         self.presenter_events.retain(|(id, _)| id != device_id);
         self.activity.calls.remove(device_id);

@@ -66,6 +66,10 @@ impl RemotePlayer {
         }
     }
 
+    fn track(&self) -> impl PartialEq + '_ {
+        (&self.title, &self.artist, &self.album, self.length, &self.art_url, &self.art_file)
+    }
+
     /// Position now, advancing while playing (`MprisPlayer.getPosition`).
     #[must_use]
     pub fn current_position(&self) -> i64 {
@@ -88,6 +92,8 @@ pub enum Update {
     },
     Nothing,
 }
+
+const SEEKED_BY_MS: u64 = 1000;
 
 /// At most this many players per phone (each one is exported on its own bus connection).
 pub const MAX_PLAYERS: usize = 16;
@@ -276,6 +282,8 @@ impl Player {
         let _ = track; // one track at a time on the phone
         self.send(json!({ "SetPosition": position / 1000 }));
     }
+    #[zbus(signal)]
+    async fn seeked(emitter: &zbus::object_server::SignalEmitter<'_>, position: i64) -> zbus::Result<()>;
     #[zbus(property)]
     fn playback_status(&self) -> String {
         if self.snapshot().is_playing { "Playing" } else { "Paused" }.into()
@@ -396,21 +404,41 @@ impl Exported {
     }
 
     /// Copies the new state in and tells MPRIS clients what changed.
-    pub async fn update(&self, player: &RemotePlayer) {
-        if let Ok(mut state) = self.state.lock() {
-            *state = player.clone();
-        }
+    pub async fn update(&self, new: &RemotePlayer) {
+        let Ok(old) = self.state.lock().map(|mut state| std::mem::replace(&mut *state, new.clone())) else { return };
         let Ok(iface) = self.connection.object_server().interface::<_, Player>("/org/mpris/MediaPlayer2").await else {
             return;
         };
         let emitter = iface.signal_emitter();
         let player = iface.get().await;
-        let _ = player.playback_status_changed(emitter).await;
-        let _ = player.metadata_changed(emitter).await;
-        let _ = player.volume_changed(emitter).await;
-        let _ = player.can_go_next_changed(emitter).await;
-        let _ = player.can_go_previous_changed(emitter).await;
-        let _ = player.can_seek_changed(emitter).await;
+        if old.is_playing != new.is_playing {
+            let _ = player.playback_status_changed(emitter).await;
+        }
+        if old.track() != new.track() {
+            let _ = player.metadata_changed(emitter).await;
+        }
+        if old.volume != new.volume {
+            let _ = player.volume_changed(emitter).await;
+        }
+        if old.can_play != new.can_play {
+            let _ = player.can_play_changed(emitter).await;
+        }
+        if old.can_pause != new.can_pause {
+            let _ = player.can_pause_changed(emitter).await;
+        }
+        if old.can_go_next != new.can_go_next {
+            let _ = player.can_go_next_changed(emitter).await;
+        }
+        if old.can_go_previous != new.can_go_previous {
+            let _ = player.can_go_previous_changed(emitter).await;
+        }
+        if old.can_seek != new.can_seek {
+            let _ = player.can_seek_changed(emitter).await;
+        }
+        let position = new.current_position();
+        if old.current_position().abs_diff(position) > SEEKED_BY_MS {
+            let _ = Player::seeked(emitter, position.saturating_mul(1000)).await;
+        }
     }
 }
 

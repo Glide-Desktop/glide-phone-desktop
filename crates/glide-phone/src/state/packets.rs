@@ -19,7 +19,7 @@ use crate::protocol::packet::{
     NetworkPacket, PACKET_TYPE_BATTERY, PACKET_TYPE_CLIPBOARD, PACKET_TYPE_FINDMYPHONE_REQUEST,
     PACKET_TYPE_NOTIFICATION, PACKET_TYPE_PAIR, PACKET_TYPE_PING, PACKET_TYPE_PRESENTER, PACKET_TYPE_SHARE_REQUEST,
 };
-use crate::protocol::pair::PairState;
+use crate::protocol::pair::{PairBody, PairState};
 use crate::sound::AlarmHandle;
 
 impl PhoneManager {
@@ -38,7 +38,8 @@ impl PhoneManager {
         let device_name = device.name.clone();
 
         if device.pair_state != PairState::Paired && packet.packet_type != PACKET_TYPE_PAIR {
-            return Ok(None);
+            let refuse = device.pair_state == PairState::Unpaired && self.refused_links.insert(device_id.to_string());
+            return if refuse { Ok(Some(PairBody::reject().to_packet()?)) } else { Ok(None) };
         }
 
         match packet.packet_type.as_str() {
@@ -111,7 +112,8 @@ impl PhoneManager {
                 if let Some(ringing) = self.alarms.remove(device_id).filter(AlarmHandle::is_active) {
                     ringing.stop();
                 } else {
-                    self.alarms.insert(device_id.to_string(), handle_find_this_device(&device_name));
+                    let alarm = handle_find_this_device(&device_name, self.notify.clone());
+                    self.alarms.insert(device_id.to_string(), alarm);
                 }
                 self.notify.notify_waiters();
             }
@@ -329,6 +331,7 @@ impl PhoneManager {
     fn handle_sms(&mut self, device_id: &str, packet: &NetworkPacket) {
         let inbox = self.sms.entry(device_id.to_string()).or_default();
         let fresh = inbox.merge(&packet.body);
+        self.sms_version += 1;
         inbox.synced = true; // the first packet (the conversation list) is never announced
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         for message in fresh {

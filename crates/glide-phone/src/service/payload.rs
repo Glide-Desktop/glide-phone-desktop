@@ -153,7 +153,7 @@ pub(super) fn create_unique(dir: &Path, filename: &str) -> Option<(std::fs::File
 async fn save_shared_file(
     stream: &mut (impl tokio::io::AsyncRead + Unpin), size: u64, exact: bool, filename: &str,
 ) -> Option<PathBuf> {
-    let dir = glide_config::home()?.join("Downloads");
+    let dir = crate::plugins::screenshots::user_dir("XDG_DOWNLOAD_DIR", "Downloads")?;
     save_stream_into(stream, size, exact, &dir, filename).await
 }
 

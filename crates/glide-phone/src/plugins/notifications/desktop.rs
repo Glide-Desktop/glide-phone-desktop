@@ -1,30 +1,31 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use super::ActiveNotification;
 
-static DESKTOP_NOTIFY_IDS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+static DESKTOP_NOTIFY_IDS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
+const MAX_DESKTOP_NOTIFY_IDS: usize = 256;
 
 fn remember_desktop_notify_id(seq: u64, id: u32) {
-    let mut guard = DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner);
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() > 256 {
-        map.clear();
+    let mut ids = DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+    ids.insert(seq, id);
+    if ids.len() > MAX_DESKTOP_NOTIFY_IDS {
+        ids.pop_first();
     }
-    map.insert(seq, id);
 }
 
 fn lookup_desktop_notify_id(seq: u64) -> Option<u32> {
-    DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&seq).copied()
+    DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner).get(&seq).copied()
 }
 
 pub(super) fn take_desktop_notify_id(seq: u64) -> Option<u32> {
-    DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner).as_mut()?.remove(&seq)
+    DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner).remove(&seq)
 }
 
 fn shown_seq(desktop_id: u32) -> Option<u64> {
-    let guard = DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.as_ref()?.iter().find(|(_, id)| **id == desktop_id).map(|(seq, _)| *seq)
+    let ids = DESKTOP_NOTIFY_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+    ids.iter().find(|(_, id)| **id == desktop_id).map(|(seq, _)| *seq)
 }
 
 pub(super) fn dispatch_desktop_notification(device_name: &str, active: &ActiveNotification, is_upgrade: bool) {
@@ -125,6 +126,9 @@ pub async fn watch_popups(manager: std::sync::Arc<tokio::sync::Mutex<crate::stat
             continue;
         }
         let Some(seq) = shown_seq(id) else { continue };
+        if matches!(event, Event::Closed { .. }) {
+            take_desktop_notify_id(seq);
+        }
         let mut mgr = manager.lock().await;
         let found = mgr.devices.iter().find_map(|(device, state)| {
             let active = state.notifications.values().find(|n| n.seq == seq)?;
@@ -141,7 +145,6 @@ pub async fn watch_popups(manager: std::sync::Arc<tokio::sync::Mutex<crate::stat
                 let _ = mgr.trigger_notification_action(&device, &key, &action);
             }
             PopupReaction::Dismiss { id: notification } => {
-                take_desktop_notify_id(seq);
                 if !answered.remove(&id) {
                     mgr.dismiss_notification(&device, &notification);
                 }
@@ -150,5 +153,25 @@ pub async fn watch_popups(manager: std::sync::Arc<tokio::sync::Mutex<crate::stat
         if answered.len() > 256 {
             answered.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_popup_still_open_is_known_after_many_others_until_it_is_the_oldest() {
+        let first = 1_000_000;
+        for at in 0..MAX_DESKTOP_NOTIFY_IDS as u64 {
+            remember_desktop_notify_id(first + at, 5_000_000 + at as u32);
+        }
+        assert_eq!(shown_seq(5_000_001), Some(first + 1));
+        remember_desktop_notify_id(first + 1000, 6_000_000);
+        remember_desktop_notify_id(first + 1000, 6_000_001);
+        assert_eq!(shown_seq(5_000_001), Some(first + 1), "only the oldest one is forgotten");
+        assert_eq!(shown_seq(6_000_000), None, "a replaced popup has a new id");
+        assert_eq!(take_desktop_notify_id(first + 1000), Some(6_000_001));
+        assert_eq!(shown_seq(6_000_001), None);
     }
 }

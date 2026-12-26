@@ -10,9 +10,10 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Mutex, Notify, watch};
 
+pub use self::connection::DiscoveryNeeds;
 use self::pairing::PAIRING_TIMEOUT;
 use self::share_input::ShareInput;
 use crate::config::PhoneConfig;
@@ -132,6 +133,8 @@ pub struct PhoneManager {
     explicit_pairing_peers: HashSet<String>,
     outdated_glide_peers: HashSet<String>,
     explicit_pairings: HashMap<String, (bool, bool, Instant)>,
+    refused_links: HashSet<String>,
+    search_until: Option<Instant>,
     clipboard: Option<(String, i64)>,
     activity: Activity,
     presenter_events: VecDeque<(String, PresenterEvent)>,
@@ -150,6 +153,7 @@ pub struct PhoneManager {
     last_addresses: HashMap<String, IpAddr>,
     /// The phones' text messages, by device.
     pub sms: HashMap<String, Inbox>,
+    pub sms_version: u64,
     /// The phones' media players, by device.
     pub phone_media: HashMap<String, BTreeMap<String, RemotePlayer>>,
     /// The phones' own volumes (Glide only), by device.
@@ -168,6 +172,34 @@ pub struct PhoneManager {
     /// Set when a phone asked to set commands up here; the window opens that section.
     pub commands_setup_requested: bool,
     pub notify: Arc<Notify>,
+    pub network: watch::Sender<()>,
+}
+
+async fn until(manager: &Mutex<PhoneManager>, holds: impl Fn(&PhoneManager) -> bool) {
+    let notify = manager.lock().await.notify.clone();
+    loop {
+        let changed = notify.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if holds(&*manager.lock().await) {
+            return;
+        }
+        changed.await;
+    }
+}
+
+pub async fn run_while<F: Future>(
+    manager: Arc<Mutex<PhoneManager>>, wanted: impl Fn(&PhoneManager) -> bool, mut job: impl FnMut() -> F,
+) {
+    loop {
+        until(&manager, &wanted).await;
+        let unwanted = until(&manager, |mgr| !wanted(mgr));
+        tokio::pin!(unwanted);
+        tokio::select! {
+            () = &mut unwanted => {}
+            _ = job() => unwanted.await,
+        }
+    }
 }
 
 impl PhoneManager {
@@ -219,6 +251,8 @@ impl PhoneManager {
             explicit_pairing_peers: HashSet::new(),
             outdated_glide_peers: HashSet::new(),
             explicit_pairings: HashMap::new(),
+            refused_links: HashSet::new(),
+            search_until: None,
             clipboard: None,
             activity: Activity::default(),
             presenter_events: VecDeque::new(),
@@ -233,6 +267,7 @@ impl PhoneManager {
             local,
             files_allowed_path,
             sms: HashMap::new(),
+            sms_version: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             last_addresses: HashMap::new(),
             browse_requested: HashMap::new(),
             share_input,
@@ -242,6 +277,7 @@ impl PhoneManager {
             typist: None,
             digitizer: None,
             notify: Arc::new(Notify::new()),
+            network: watch::Sender::new(()),
         }
     }
 

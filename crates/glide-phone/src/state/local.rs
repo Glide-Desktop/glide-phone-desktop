@@ -65,6 +65,16 @@ impl PhoneManager {
         self.is_paired(device_id) && self.image_clipboard_peers.contains(device_id)
     }
 
+    #[must_use]
+    pub fn shares_clipboard_images(&self) -> bool {
+        self.senders.keys().any(|id| self.takes_clipboard_images(id))
+    }
+
+    pub fn local_clipboard_unread(&mut self) {
+        clipboard::forget_image();
+        self.clipboard = None;
+    }
+
     /// This computer's clipboard now holds an image: send it to the phones that take them.
     pub fn local_clipboard_image(&mut self, mime: &'static str, bytes: Vec<u8>) {
         if !clipboard::remember_image(&bytes) {

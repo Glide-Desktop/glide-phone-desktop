@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use glide_paint::Painter;
 use glide_theme::Color;
@@ -305,6 +307,16 @@ pub fn build_badged_notification_icon(
 pub(super) fn build_badged_notification_icon_with_kind(
     app_name: &str, payload_png: Option<&[u8]>, payload_hash: Option<&str>,
 ) -> Option<(String, bool)> {
+    type Drawn = HashMap<(String, String), (String, bool)>;
+    static DRAWN: OnceLock<Mutex<Drawn>> = OnceLock::new();
+    let drawn = DRAWN.get_or_init(Mutex::default);
+    let key = payload_hash.map(|hash| (app_name.to_string(), hash.to_string()));
+    if let Some(known) = key.as_ref().and_then(|key| drawn.lock().ok()?.get(key).cloned())
+        && std::path::Path::new(&known.0).is_file()
+    {
+        return Some(known);
+    }
+
     let dir = icon_cache_dir();
     std::fs::create_dir_all(&dir).ok()?;
 
@@ -322,5 +334,12 @@ pub(super) fn build_badged_notification_icon_with_kind(
         glide_config::write_atomic(&file_path, &png_bytes, 0o644).ok()?;
         prune_icon_cache(&dir, MAX_CACHED_ICON_FILES);
     }
-    Some((file_path.to_string_lossy().into_owned(), has_avatar))
+    let icon = (file_path.to_string_lossy().into_owned(), has_avatar);
+    if let (Some(key), Some(_), Ok(mut drawn)) = (key, resolved_bytes, drawn.lock()) {
+        if drawn.len() >= MAX_CACHED_ICON_FILES {
+            drawn.clear();
+        }
+        drawn.insert(key, icon.clone());
+    }
+    Some(icon)
 }

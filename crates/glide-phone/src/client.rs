@@ -79,6 +79,8 @@ daemon_methods! {
     fn share_input_edge(&self) -> String;
     fn set_share_input_edge(&self, edge: &str) -> bool;
     fn list_sms_json(&self) -> String;
+    fn sms_version(&self) -> u64;
+    fn search_devices(&self) -> bool;
     fn request_sms_conversations(&self, device_id: &str) -> bool;
     fn request_sms_thread(&self, device_id: &str, thread: i64) -> bool;
     fn send_sms(&self, device_id: &str, addresses: Vec<String>, text: &str) -> bool;

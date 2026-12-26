@@ -57,56 +57,59 @@ pub fn apply(content: &str) {
 pub enum LocalClip {
     Text(String),
     Image(&'static str, Vec<u8>),
+    UnreadImage,
 }
 
 /// Watches this computer's clipboard (Wayland, `wl-paste --watch`) and reports each new
 /// text, or image when there is no text, to `on_change`. Secrets from password managers
 /// (`x-kde-passwordManagerHint`) are skipped, like KDE Connect does.
-pub fn watch(on_change: impl Fn(LocalClip) + Send + 'static) {
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
-    tokio::spawn(async move {
-        // On each change: the offered types on one line; the content is read once picked.
-        let script = "cat >/dev/null; wl-paste -l 2>/dev/null | tr '\\n' ' '; echo";
-        loop {
-            let child = tokio::process::Command::new("wl-paste")
-                .args(["--watch", "sh", "-c", script])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn();
-            let Ok(mut child) = child else {
-                tracing::info!("wl-paste is not available; the computer's clipboard is not shared");
-                return;
-            };
-            if let Some(stdout) = child.stdout.take() {
-                use tokio::io::AsyncBufReadExt as _;
-                let mut lines = tokio::io::BufReader::new(stdout).lines();
-                while let Ok(Some(types)) = lines.next_line().await {
-                    match pick(&types) {
-                        Some(Pick::Text) => {
-                            if let Some(bytes) = paste(&["--no-newline", "--type", "text"], MAX_CLIPBOARD_BYTES).await
-                                && let Ok(text) = String::from_utf8(bytes)
-                            {
-                                forget_image();
-                                on_change(LocalClip::Text(text));
-                            }
+pub async fn watch(wants_images: impl AsyncFn() -> bool, on_change: impl Fn(LocalClip)) {
+    // On each change: the offered types, then an empty line; the content is read once picked.
+    let script = "cat >/dev/null; wl-paste -l 2>/dev/null; echo";
+    loop {
+        let child = tokio::process::Command::new("wl-paste")
+            .args(["--watch", "sh", "-c", script])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let Ok(mut child) = child else {
+            tracing::info!("wl-paste is not available; the computer's clipboard is not shared");
+            return;
+        };
+        if let Some(stdout) = child.stdout.take() {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            let mut types = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.is_empty() {
+                    types.push_str(&line);
+                    types.push(' ');
+                    continue;
+                }
+                match pick(&std::mem::take(&mut types)) {
+                    Some(Pick::Text) => {
+                        if let Some(bytes) = paste(&["--no-newline", "--type", "text"], MAX_CLIPBOARD_BYTES).await
+                            && let Ok(text) = String::from_utf8(bytes)
+                        {
+                            forget_image();
+                            on_change(LocalClip::Text(text));
                         }
-                        Some(Pick::Image(mime)) => {
-                            if let Some(bytes) = paste(&["--type", mime], MAX_IMAGE_BYTES).await {
-                                on_change(LocalClip::Image(mime, bytes));
-                            }
-                        }
-                        None => {}
                     }
+                    Some(Pick::Image(_)) if !wants_images().await => on_change(LocalClip::UnreadImage),
+                    Some(Pick::Image(mime)) => {
+                        if let Some(bytes) = paste(&["--type", mime], MAX_IMAGE_BYTES).await {
+                            on_change(LocalClip::Image(mime, bytes));
+                        }
+                    }
+                    None => {}
                 }
             }
-            let _ = child.wait().await;
-            // The compositor went away or restarted: try again shortly.
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
-    });
+        let _ = child.wait().await;
+        // The compositor went away or restarted: try again shortly.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

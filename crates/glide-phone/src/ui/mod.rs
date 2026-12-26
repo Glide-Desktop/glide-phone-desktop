@@ -13,8 +13,8 @@ use glide_sdk::iced::widget::{column, row};
 use glide_sdk::prelude::*;
 use glide_sdk::widget::Icon;
 
-pub(crate) use self::backend::ask;
-use self::backend::{copy_text, off_thread, snapshot};
+pub(crate) use self::backend::{PhoneInput, ask, send_input};
+use self::backend::{changes, copy_text, off_thread, snapshot};
 pub use self::backend::{global_manager, set_global_manager};
 use crate::panels;
 use crate::plugins::battery::BatteryState;
@@ -76,6 +76,8 @@ pub struct PhoneApp {
     pub page: Page,
     pub ringing_local: bool,
     refreshing: bool,
+    refresh_again: bool,
+    sms_version: Option<u64>,
     pub panels: panels::Panels,
     /// Replies being written, by notification id.
     reply_drafts: HashMap<String, String>,
@@ -116,7 +118,7 @@ pub enum Message {
     Loaded(Option<Option<State>>),
 }
 
-/// Everything the window shows, read from the daemon twice a second.
+/// Everything the window shows, read from the daemon whenever it changed.
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub cards: Vec<PhoneCardData>,
@@ -126,10 +128,26 @@ pub struct State {
     pub phone_media: panels::PhoneMedia,
     pub phone_volumes: panels::PhoneVolumes,
     pub phone_actions: panels::PhoneActions,
-    pub sms: HashMap<String, Inbox>,
+    pub sms: Option<HashMap<String, Inbox>>,
+    pub sms_version: Option<u64>,
 }
 
+const SLOW_REFRESH: Duration = Duration::from_secs(30);
+
 impl PhoneApp {
+    fn shown_page(&self) -> Page {
+        if self.current().is_some() { self.page } else { Page::Pairing }
+    }
+
+    fn refresh(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.refreshing, true) {
+            self.refresh_again = true;
+            return Task::none();
+        }
+        let (searching, known_sms) = (self.shown_page() == Page::Pairing, self.sms_version);
+        Task::perform(off_thread(move || snapshot(searching, known_sms)), Message::Loaded)
+    }
+
     /// The phone the pages are about: the one picked in the sidebar, else the first paired one.
     fn current(&self) -> Option<&PhoneCardData> {
         let paired = |d: &&PhoneCardData| d.pair_state == PairState::Paired;
@@ -211,7 +229,10 @@ impl PhoneApp {
             self.panels.phone_media = state.phone_media;
             self.panels.phone_volumes = state.phone_volumes;
             self.panels.phone_actions = state.phone_actions;
-            self.panels.sms = state.sms;
+            if let Some(sms) = state.sms {
+                self.panels.sms = sms;
+            }
+            self.sms_version = state.sms_version;
             self.panels.device_names = self.devices.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
             self.panels.device = self.current().filter(|d| d.connected).map(|d| d.id.clone());
             self.panels.keyboard_off =
@@ -307,6 +328,8 @@ impl App for PhoneApp {
                 page: Page::default(),
                 ringing_local: false,
                 refreshing: false,
+                refresh_again: false,
+                sms_version: None,
                 panels: panels::Panels::default(),
                 reply_drafts: HashMap::new(),
             },
@@ -319,13 +342,23 @@ impl App for PhoneApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        glide_sdk::iced::time::every(Duration::from_millis(500)).map(|_| Message::Refresh)
+        let counting_down = self.devices.iter().any(|device| device.pairing_left.is_some());
+        let tick = if counting_down { Duration::from_secs(1) } else { SLOW_REFRESH };
+        Subscription::batch([
+            Subscription::run(changes).map(|()| Message::Refresh),
+            glide_sdk::iced::time::every(tick).map(|_| Message::Refresh),
+        ])
     }
 
     fn update(&mut self, message: Message, shell: &mut Shell<Message>) -> Task<Message> {
         match message {
             Message::SelectDevice(id) => self.select(id),
-            Message::Open(page) => self.page = page,
+            Message::Open(page) => {
+                self.page = page;
+                if page == Page::Pairing {
+                    return self.refresh();
+                }
+            }
             Message::ReplyDraft(notification, text) => _ = self.reply_drafts.insert(notification, text),
             Message::SendReply(device, notification) => self.send_reply(&device, &notification, shell),
             Message::MuteCall(device) => Self::mute_call(&device, shell),
@@ -380,12 +413,13 @@ impl App for PhoneApp {
             }
             Message::FilesChosen(id, paths) => Self::send_files(&id, paths, shell),
             Message::Panel(message) => return self.panels.update(message),
-            Message::Refresh => {
-                if !std::mem::replace(&mut self.refreshing, true) {
-                    return Task::perform(off_thread(snapshot), Message::Loaded);
+            Message::Refresh => return self.refresh(),
+            Message::Loaded(state) => {
+                self.apply_state(state.flatten(), shell);
+                if std::mem::take(&mut self.refresh_again) {
+                    return self.refresh();
                 }
             }
-            Message::Loaded(state) => self.apply_state(state.flatten(), shell),
         }
         Task::none()
     }
@@ -393,7 +427,7 @@ impl App for PhoneApp {
     fn view<'a>(&'a self, shell: &'a Shell<Message>) -> Element<'a, Message> {
         let paint = shell.paint();
         let current = self.current();
-        let page = if current.is_some() { self.page } else { Page::Pairing };
+        let page = self.shown_page();
 
         let mut list_col = column![].spacing(SP4);
         if self.ringing_local {

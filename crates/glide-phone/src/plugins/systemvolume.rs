@@ -10,6 +10,8 @@ pub const PACKET_TYPE_SYSTEMVOLUME: &str = "kdeconnect.systemvolume";
 pub const PACKET_TYPE_SYSTEMVOLUME_REQUEST: &str = "kdeconnect.systemvolume.request";
 /// `PA_VOLUME_NORM`: 100 %.
 pub const MAX_VOLUME: i64 = 65536;
+const BURST_GAP: std::time::Duration = std::time::Duration::from_millis(150);
+const BURST_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sink {
@@ -113,7 +115,7 @@ pub async fn handle_request(body: &Json, sender: &crate::state::PacketSender) {
 }
 
 /// Re-sends the outputs to phones whenever they change (`pactl subscribe`).
-pub async fn watch(on_packet: impl Fn(NetworkPacket) + Send + 'static) {
+pub async fn watch(on_packet: impl Fn(NetworkPacket)) {
     use tokio::io::AsyncBufReadExt as _;
     loop {
         let Ok(mut child) = tokio::process::Command::new("pactl")
@@ -134,7 +136,10 @@ pub async fn watch(on_packet: impl Fn(NetworkPacket) + Send + 'static) {
                 continue;
             }
             // Coalesce bursts (a volume drag sends dozens of events).
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = tokio::time::timeout(BURST_LIMIT, async {
+                while let Ok(Ok(Some(_))) = tokio::time::timeout(BURST_GAP, lines.next_line()).await {}
+            })
+            .await;
             let now = sinks().await;
             if now != last {
                 on_packet(sink_list_packet(&now));

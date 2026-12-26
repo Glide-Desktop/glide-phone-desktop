@@ -149,6 +149,13 @@ pub fn handle(device_id: &str, device_name: &str, body: &Json, sender: Option<Pa
     });
 }
 
+pub async fn link_lost(device_id: &str) {
+    let Some(state) = calls().lock().await.remove(device_id) else { return };
+    if let Some(id) = state.notification {
+        let _ = glide_sdk::system::withdraw(id).await;
+    }
+}
+
 async fn wait_for_mute(id: u32, sender: Option<PacketSender>) {
     let mut events = glide_sdk::system::notification_events();
     while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::from_mins(2), events.next()).await {

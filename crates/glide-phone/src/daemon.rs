@@ -234,6 +234,15 @@ impl PhoneDaemon {
         serde_json::to_string(&recent).unwrap_or_else(|_| "{}".to_string())
     }
 
+    pub async fn sms_version(&self) -> u64 {
+        self.manager.lock().await.sms_version
+    }
+
+    pub async fn search_devices(&self) -> bool {
+        self.manager.lock().await.search();
+        true
+    }
+
     pub async fn request_sms_conversations(&self, device_id: &str) -> bool {
         self.manager.lock().await.request_sms_conversations(device_id).is_ok()
     }

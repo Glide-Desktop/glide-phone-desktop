@@ -84,7 +84,8 @@ impl Inbox {
                 }
             }
             let thread = self.threads.entry(message.thread).or_default();
-            if thread.iter().any(|m| m.uid == message.uid) {
+            if let Some(known) = thread.iter_mut().find(|m| m.uid == message.uid) {
+                known.read = message.read;
                 continue;
             }
             if self.synced && message.incoming() && message.date > self.newest {
@@ -244,6 +245,17 @@ mod tests {
         mirrored.request_reply_id = Some("key".into());
         mirrored.body = "Інше повідомлення".into();
         assert!(!mirrored_with_reply([&mirrored], &message), "another conversation");
+    }
+
+    #[test]
+    fn a_message_read_on_the_phone_is_read_here_too() {
+        let mut inbox = Inbox::default();
+        let mut message = sms(5, 7, 500, TYPE_INBOX, "Привіт");
+        inbox.merge(&json!({ "messages": [message.clone()] }));
+        assert_eq!(inbox.unread(7), 1);
+        message["read"] = json!(1);
+        inbox.merge(&json!({ "messages": [message] }));
+        assert_eq!((inbox.unread(7), inbox.threads[&7].len()), (0, 1));
     }
 
     fn sms(uid: i64, thread: i64, date: i64, kind: i64, body: &str) -> Json {

@@ -143,6 +143,12 @@ pub struct Translator {
 }
 
 impl Translator {
+    pub fn finish(&mut self) -> Option<NetworkPacket> {
+        std::mem::take(self)
+            .dragging
+            .then(|| NetworkPacket::new(PACKET_TYPE_MOUSEPAD_REQUEST, json!({ "singlerelease": true })))
+    }
+
     #[must_use]
     pub fn packets(&mut self, event: &Captured, edge: Edge) -> Vec<NetworkPacket> {
         let pad = |body: serde_json::Value| NetworkPacket::new(PACKET_TYPE_MOUSEPAD_REQUEST, body);

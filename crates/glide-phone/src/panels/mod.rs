@@ -25,7 +25,7 @@ use crate::plugins::phone_volume::PhoneSink;
 use crate::plugins::remote_media::RemotePlayer;
 use crate::plugins::runcommand::PhoneAction;
 use crate::plugins::sms::Inbox;
-use crate::ui::{Message, ask};
+use crate::ui::{Message, PhoneInput, ask, send_input};
 
 pub type PhoneMedia = HashMap<String, BTreeMap<String, RemotePlayer>>;
 pub type PhoneVolumes = HashMap<String, Vec<PhoneSink>>;
@@ -44,6 +44,7 @@ pub struct Panels {
     pad_down: bool,
     pad_last: Option<glide_sdk::iced::Point>,
     pad_travel: f32,
+    pad_rest: glide_sdk::iced::Vector,
     pub typed: String,
     pub share_draft: String,
     pub sms: HashMap<String, Inbox>,
@@ -112,10 +113,7 @@ pub enum PanelMessage {
 impl Panels {
     pub fn update(&mut self, message: PanelMessage) -> Task<Message> {
         match message {
-            PanelMessage::PadPress => {
-                self.pad_down = true;
-                self.pad_travel = 0.0;
-            }
+            PanelMessage::PadPress => self.pad_pressed(),
             PanelMessage::PadRelease => {
                 // A press without movement is a tap: a click on the phone.
                 if self.pad_down && self.pad_travel < 4.0 {
@@ -213,13 +211,26 @@ impl Panels {
         Task::none()
     }
 
+    fn pad_pressed(&mut self) {
+        self.pad_down = true;
+        self.pad_last = None;
+        self.pad_travel = 0.0;
+        self.pad_rest = glide_sdk::iced::Vector::ZERO;
+    }
+
     fn pad_moved(&mut self, point: glide_sdk::iced::Point) {
-        if let Some(last) = self.pad_last.replace(point)
-            && self.pad_down
-        {
-            let (dx, dy) = (point.x - last.x, point.y - last.y);
-            self.pad_travel += dx.abs() + dy.abs();
-            self.input(json!({ "dx": dx, "dy": dy }));
+        if !self.pad_down {
+            return;
+        }
+        if let Some(last) = self.pad_last.replace(point) {
+            let moved = point - last;
+            self.pad_travel += moved.x.abs() + moved.y.abs();
+            let whole = whole_pixels(&mut self.pad_rest, moved);
+            if whole != (0, 0)
+                && let Some(device) = self.device.clone()
+            {
+                send_input(device, PhoneInput::Move(whole.0, whole.1));
+            }
         }
     }
 
@@ -373,10 +384,16 @@ impl Panels {
 
     /// Sends a mousepad request to the first reachable phone.
     fn input(&self, body: serde_json::Value) {
-        let Some(device) = self.device.as_ref() else { return };
-        let text = body.to_string();
-        let _ = ask(|p| p.control_phone_input(device, &text), |m| m.control_phone_input(device, body).is_ok());
+        let Some(device) = self.device.clone() else { return };
+        send_input(device, PhoneInput::Request(body));
     }
+}
+
+fn whole_pixels(rest: &mut glide_sdk::iced::Vector, moved: glide_sdk::iced::Vector) -> (i64, i64) {
+    let sum = *rest + moved;
+    let whole = glide_sdk::iced::Vector::new(sum.x.trunc(), sum.y.trunc());
+    *rest = sum - whole;
+    (whole.x as i64, whole.y as i64)
 }
 
 /// What turns `old` into `new` at the end of the phone's field: backspaces, then text.

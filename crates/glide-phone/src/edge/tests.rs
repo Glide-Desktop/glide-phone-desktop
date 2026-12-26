@@ -110,6 +110,15 @@ fn crossing_the_edge_tells_the_phone_where_to_enter() {
 }
 
 #[test]
+fn a_drag_that_is_cut_off_lets_go_on_the_phone() {
+    let mut t = Translator::default();
+    let press = Captured::Button { code: BTN_LEFT, pressed: true };
+    bodies(&mut t, &[press, Captured::Motion { dx: 3.0, dy: 0.0 }]);
+    assert_eq!(t.finish().expect("the phone lets go").body, json!({ "singlerelease": true }));
+    assert!(t.finish().is_none(), "nothing is held any more");
+}
+
+#[test]
 fn clicks_drags_and_scrolls_become_mousepad_requests() {
     let mut t = Translator::default();
     let press = Captured::Button { code: BTN_LEFT, pressed: true };

@@ -153,6 +153,7 @@ impl PhoneManager {
         if is_now_paired {
             self.send_to_device(device_id, create_request_packet());
             self.greet(device_id);
+            self.refresh_share_input();
         }
         self.notify.notify_waiters();
         Ok(packet)
@@ -172,10 +173,10 @@ impl PhoneManager {
         }
     }
 
-    pub fn reject_pair(&mut self, device_id: &str) -> Result<NetworkPacket, Box<dyn std::error::Error + Send + Sync>> {
-        self.pairing_timestamps.remove(device_id);
-        let pair_id = self.pairing_ids.remove(device_id);
+    fn unpair(&mut self, device_id: &str) {
         self.explicit_pairings.remove(device_id);
+        self.pairing_timestamps.remove(device_id);
+        self.pairing_ids.remove(device_id);
         self.presenter_events.retain(|(id, _)| id != device_id);
         if let Some(device) = self.devices.get_mut(device_id) {
             device.pair_state = PairState::Unpaired;
@@ -184,6 +185,12 @@ impl PhoneManager {
         }
         self.config.paired_devices.remove(device_id);
         self.config.save_if_configured();
+        self.refresh_share_input();
+    }
+
+    pub fn reject_pair(&mut self, device_id: &str) -> Result<NetworkPacket, Box<dyn std::error::Error + Send + Sync>> {
+        let pair_id = self.pairing_ids.get(device_id).copied();
+        self.unpair(device_id);
         let pair_body = PairBody { pair: false, timestamp: None, pair_id };
         let packet = pair_body.to_packet()?;
         self.send_to_device(device_id, packet.clone());
@@ -203,17 +210,14 @@ impl PhoneManager {
             self.handle_explicit_pair_packet(device_id, packet);
             return;
         }
-        let (Ok(pair), Some(device)) = (PairBody::from_packet(packet), self.devices.get_mut(device_id)) else {
-            return;
-        };
+        let Ok(pair) = PairBody::from_packet(packet) else { return };
+        if pair.pair && pair.timestamp.is_some() && self.is_paired(device_id) {
+            tracing::info!(%device_id, "the phone lost our pairing and asks for a new one");
+            self.unpair(device_id);
+        }
+        let Some(device) = self.devices.get_mut(device_id) else { return };
         if !pair.pair {
-            self.pairing_timestamps.remove(device_id);
-            device.pair_state = PairState::Unpaired;
-            device.notifications.clear();
-            device.seen_notifications.clear();
-            self.presenter_events.retain(|(id, _)| id != device_id);
-            self.config.paired_devices.remove(device_id);
-            self.config.save_if_configured();
+            self.unpair(device_id);
         } else if device.pair_state == PairState::RequestedByLocal {
             let Some(fingerprint) = device.peer_fingerprint.clone().filter(|fingerprint| !fingerprint.is_empty())
             else {
@@ -256,17 +260,7 @@ impl PhoneManager {
                 return;
             }
             tracing::info!(%device_id, "peer rejected or cancelled pairing");
-            self.explicit_pairings.remove(device_id);
-            self.pairing_timestamps.remove(device_id);
-            self.pairing_ids.remove(device_id);
-            if let Some(device) = self.devices.get_mut(device_id) {
-                device.pair_state = PairState::Unpaired;
-                device.notifications.clear();
-                device.seen_notifications.clear();
-            }
-            self.config.paired_devices.remove(device_id);
-            self.config.save_if_configured();
-            self.refresh_share_input();
+            self.unpair(device_id);
             self.notify.notify_waiters();
             return;
         }
@@ -275,7 +269,6 @@ impl PhoneManager {
             if now.is_none_or(|now| now.abs_diff(timestamp) > 1_800)
                 || pair.pair_id.is_none_or(|id| id > i64::MAX as u64)
                 || self.explicit_pairings.contains_key(device_id)
-                || self.is_paired(device_id)
                 || self
                     .peer_certificates
                     .get(device_id)
@@ -284,6 +277,10 @@ impl PhoneManager {
             {
                 tracing::warn!(%device_id, "ignored invalid or conflicting pairing request");
                 return;
+            }
+            if self.is_paired(device_id) {
+                tracing::info!(%device_id, "the phone lost our pairing and asks for a new one");
+                self.unpair(device_id);
             }
             self.pairing_timestamps.insert(device_id.to_string(), timestamp);
             self.pairing_ids.insert(device_id.to_string(), pair.pair_id.unwrap());
@@ -339,6 +336,7 @@ impl PhoneManager {
         self.pairing_ids.remove(device_id);
         self.send_to_device(device_id, create_request_packet());
         self.greet(device_id);
+        self.refresh_share_input();
         tracing::info!(%device_id, "pairing completed after both confirmations");
         Ok(())
     }

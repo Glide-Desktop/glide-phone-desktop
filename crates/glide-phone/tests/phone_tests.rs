@@ -679,6 +679,105 @@ fn a_device_that_only_finished_the_handshake_is_sent_nothing_but_pairing() {
 }
 
 #[test]
+fn a_phone_that_still_thinks_it_is_paired_is_told_once_per_link() {
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let mut manager = PhoneManager::new(local_config(&cert, Vec::new()), cert);
+    manager.register_discovered("phone".into(), "Pixel", DeviceType::Phone);
+    let battery = NetworkPacket::new(PACKET_TYPE_BATTERY, json!({ "currentCharge": 50, "isCharging": false }));
+    let pairs = |answer: Option<NetworkPacket>| answer.map(|packet| PairBody::from_packet(&packet).unwrap().pair);
+    for _ in 0..2 {
+        let (sender, _received) = tokio::sync::mpsc::unbounded_channel();
+        manager.register_connection("phone".into(), sender, Some("AA".into()));
+        assert_eq!(pairs(manager.handle_packet("phone", &battery).unwrap()), Some(false));
+        assert_eq!(pairs(manager.handle_packet("phone", &battery).unwrap()), None);
+    }
+    let (sender, _received) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some("AA".into()));
+    manager.accept_pair("phone", String::new()).unwrap();
+    assert_eq!(pairs(manager.handle_packet("phone", &battery).unwrap()), None, "the pairing under way goes on");
+}
+
+#[test]
+fn a_phone_that_announces_itself_over_a_link_it_may_have_lost_is_answered() {
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let mut manager = PhoneManager::new(local_config(&cert, Vec::new()), cert);
+    manager.register_discovered("phone".into(), "Pixel", DeviceType::Phone);
+    assert!(manager.answers_announcement("phone", true), "not connected yet");
+    let (sender, _received) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some("AA".into()));
+    assert!(!manager.answers_announcement("phone", false), "KDE Connect would open a second link each time");
+    assert!(manager.answers_announcement("phone", true), "its old link may be dead");
+    assert!(!manager.answers_announcement("phone", true), "a live phone answers back, and that ends there");
+    let (sender, _received) = tokio::sync::mpsc::unbounded_channel();
+    manager.register_connection("phone".into(), sender, Some("AA".into()));
+    assert!(manager.answers_announcement("phone", true));
+}
+
+#[test]
+fn a_paired_phone_that_asks_to_pair_again_lost_the_old_pairing() {
+    for explicit in [false, true] {
+        let local = IdentityCert::generate("local").unwrap();
+        let phone = IdentityCert::generate("phone").unwrap();
+        let mut manager = PhoneManager::new(local_config(&local, Vec::new()), local);
+        manager.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+        manager.accept_pair("phone", phone.fingerprint.clone()).unwrap();
+        let (sender, _received) = tokio::sync::mpsc::unbounded_channel();
+        manager.register_connection("phone".into(), sender, Some(phone.fingerprint.clone()));
+        manager.set_peer_certificate("phone", phone.cert_der.clone());
+        manager.set_explicit_pairing("phone", explicit);
+        manager.handle_packet("phone", &PairBody::accept().to_packet().unwrap()).unwrap();
+        assert_eq!(manager.devices["phone"].pair_state, PairState::Paired, "a late confirmation changes nothing");
+        let request = PairBody { pair_id: Some(42), ..PairBody::request() }.to_packet().unwrap();
+        manager.handle_packet("phone", &request).unwrap();
+        assert_eq!(manager.devices["phone"].pair_state, PairState::RequestedByPeer);
+        assert!(manager.config.paired_devices.is_empty(), "it has to be confirmed again");
+    }
+}
+
+#[tokio::test]
+async fn work_for_the_phones_runs_only_while_one_is_here() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let settled = async |expected| {
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            if RUNNING.load(Ordering::SeqCst) == expected {
+                return true;
+            }
+        }
+        false
+    };
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let manager = std::sync::Arc::new(tokio::sync::Mutex::new(PhoneManager::new(local_config(&cert, vec![]), cert)));
+    tokio::spawn(glide_phone::state::run_while(manager.clone(), PhoneManager::has_paired_connection, || async {
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        let _running = Running;
+        std::future::pending::<()>().await;
+    }));
+    let changed = manager.lock().await.notify.clone();
+    let seen = changed.notified();
+    tokio::pin!(seen);
+    seen.as_mut().enable();
+    manager.lock().await.register_discovered("phone".into(), "Phone", DeviceType::Phone);
+    tokio::time::timeout(std::time::Duration::from_secs(1), seen).await.expect("a new phone is a change");
+    for _ in 0..2 {
+        let (sender, _received) = tokio::sync::mpsc::unbounded_channel();
+        let own = sender.downgrade();
+        manager.lock().await.register_connection("phone".into(), sender, Some("AA".into()));
+        manager.lock().await.accept_pair("phone", "AA".into()).unwrap();
+        assert!(settled(1).await, "a paired phone came");
+        manager.lock().await.unregister_connection("phone", &own);
+        assert!(settled(0).await, "it left");
+    }
+}
+
+#[test]
 fn a_certificate_that_changes_while_pairing_starts_the_pairing_over() {
     let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
     let mut manager = PhoneManager::new(local_config(&cert, Vec::new()), cert);
@@ -1620,7 +1719,7 @@ async fn the_phone_sees_and_controls_this_computers_media_players() {
     let Some(bus) = glide_app::test_bus::private_bus() else { return };
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let volume = std::sync::Arc::new(std::sync::Mutex::new(0.5));
-    let _player = zbus::connection::Builder::address(bus.address.as_str())
+    let fake = zbus::connection::Builder::address(bus.address.as_str())
         .name("org.mpris.MediaPlayer2.fake")
         .serve_at("/org/mpris/MediaPlayer2", fake_player::Root)
         .serve_at("/org/mpris/MediaPlayer2", fake_player::Player { calls: calls.clone(), volume: volume.clone() })
@@ -1649,6 +1748,32 @@ async fn the_phone_sees_and_controls_this_computers_media_players() {
     handle_request(&conn, &json!({"player": "Плеєр", "setVolume": 80}), &sink).await;
     handle_request(&conn, &json!({"player": "Плеєр", "SetPosition": 1500}), &sink).await;
     assert_eq!(*calls.lock().unwrap(), ["PlayPause", "SetPosition /track/1 1500000"]);
+    let (report, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let watcher = tokio::spawn(glide_phone::plugins::mpris::watch(conn.clone(), move |packet| {
+        let _ = report.send(packet);
+    }));
+    let seek = async || {
+        for _ in 0..3 {
+            let position = (30_000_000i64,);
+            let (path, player) = ("/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player");
+            fake.emit_signal(None::<()>, path, player, "Seeked", &position).await.unwrap();
+        }
+    };
+    let mut reported = None;
+    for _ in 0..20 {
+        seek().await;
+        let wait = std::time::Duration::from_millis(500);
+        if let Ok(packet) = tokio::time::timeout(wait, reports.recv()).await {
+            reported = packet;
+            break;
+        }
+    }
+    assert_eq!(reported.expect("a seek is reported").body["pos"], 30_000);
+    seek().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(reports.try_recv().is_ok());
+    assert!(reports.try_recv().is_err(), "a burst is one packet");
+    watcher.abort();
     assert!((*volume.lock().unwrap() - 0.8).abs() < 1e-9);
     assert_eq!(sent.try_recv().expect("state after the action").body["player"], "Плеєр");
     handle_request(&conn, &json!({"requestPlayerList": true}), &sink).await;
@@ -1722,7 +1847,7 @@ async fn the_phones_players_are_mirrored_and_driven_from_this_computer() {
     // Published as an MPRIS player, the desktop's media controls reach the phone.
     let Some(bus) = glide_app::test_bus::private_bus() else { return };
     let player = manager.phone_media["pinned"]["Spotify"].clone();
-    let _export = Exported::publish(Some(&bus.address), "pinned", "Pixel", &player, sender).await.expect("publish");
+    let export = Exported::publish(Some(&bus.address), "pinned", "Pixel", &player, sender).await.expect("publish");
     let client = zbus::connection::Builder::address(bus.address.as_str()).build().await.unwrap();
     let dbus = zbus::fdo::DBusProxy::new(&client).await.unwrap();
     let name = dbus
@@ -1744,6 +1869,34 @@ async fn the_phones_players_are_mirrored_and_driven_from_this_computer() {
         }
     };
     assert_eq!(request.body, json!({"action": "PlayPause", "player": "Spotify"}));
+
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .path("/org/mpris/MediaPlayer2")
+        .build()
+        .unwrap();
+    let mut signals = zbus::MessageStream::for_match_rule(rule, &client, None).await.unwrap();
+    let mut next_signal = async || {
+        use futures_util::StreamExt as _;
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(5), signals.next()).await;
+        let message = signal.expect("a signal").unwrap().unwrap();
+        let member = message.header().member().unwrap().to_string();
+        let changed = message
+            .body()
+            .deserialize::<(String, HashMap<String, zbus::OwnedVariant>, Vec<String>)>()
+            .map(|(_, changed, _)| changed.into_keys().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (member, changed)
+    };
+    let mut state = player;
+    state.position_at = Some(std::time::Instant::now());
+    export.update(&state).await;
+    state.can_pause = false;
+    export.update(&state).await;
+    assert_eq!(next_signal().await, ("PropertiesChanged".into(), vec!["CanPause".to_string()]), "only what changed");
+    state.position += 60_000;
+    export.update(&state).await;
+    assert_eq!(next_signal().await.0, "Seeked");
 }
 
 #[tokio::test]

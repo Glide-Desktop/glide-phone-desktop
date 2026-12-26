@@ -46,6 +46,11 @@ fn notifications_are_siblings(existing: &ActiveNotification, incoming: &Incoming
     if existing.id == incoming.id || existing.app_name != incoming.app_name {
         return false;
     }
+    if (existing.title.is_empty() && existing.body.is_empty())
+        || (incoming.title.is_empty() && incoming.body.is_empty())
+    {
+        return false;
+    }
     if existing.title == incoming.title && existing.body == incoming.body {
         return true;
     }
@@ -242,9 +247,11 @@ pub fn handle_notification_packet_with_payload<S: BuildHasher, H: BuildHasher>(
     let app_name = if app_name.is_empty() { "Phone".to_string() } else { app_name };
     let title = collapse_whitespace(payload.title.as_deref().unwrap_or_default());
     let body = collapse_whitespace(payload.text.as_deref().or(payload.ticker.as_deref()).unwrap_or_default());
-    if title.is_empty() && body.is_empty() {
+    let hidden = payload.title.is_none() && payload.text.is_none() && payload.ticker.is_none();
+    if title.is_empty() && body.is_empty() && !hidden {
         return Ok(None);
     }
+    let posted = posted_at(payload.time.as_ref());
 
     let is_silent = payload.silent.unwrap_or(false);
     let (built_icon, incoming_has_avatar) =
@@ -262,7 +269,8 @@ pub fn handle_notification_packet_with_payload<S: BuildHasher, H: BuildHasher>(
         silent: is_silent,
     };
 
-    let signature = (title.clone(), body.clone());
+    let signature =
+        if hidden { (String::new(), posted.unwrap_or_default().to_string()) } else { (title.clone(), body.clone()) };
     let sibling_id = active_notifications
         .values()
         .find(|existing| notifications_are_siblings(existing, &incoming))
@@ -277,7 +285,9 @@ pub fn handle_notification_packet_with_payload<S: BuildHasher, H: BuildHasher>(
     if prev.is_none() && active_notifications.len() >= MAX_ACTIVE_NOTIFICATIONS {
         return Ok(None);
     }
-    let already_in_active = prev.is_some_and(|existing| existing.title == title && existing.body == body);
+    let already_in_active = prev.is_some_and(|existing| {
+        existing.title == title && existing.body == body && (!hidden || posted.is_none_or(|time| time == existing.time))
+    });
     let already_in_history = seen_history.get(&clean_id) == Some(&signature);
     let already_seen = already_in_active || already_in_history;
     let prev_had_avatar = prev.is_some_and(|existing| existing.has_avatar);
@@ -313,9 +323,7 @@ pub fn handle_notification_packet_with_payload<S: BuildHasher, H: BuildHasher>(
         icon_path,
         has_avatar,
         notified_desktop: prev_notified,
-        time: posted_at(payload.time.as_ref())
-            .or_else(|| prev.map(|existing| existing.time))
-            .unwrap_or_else(now_millis),
+        time: posted.or_else(|| prev.map(|existing| existing.time)).unwrap_or_else(now_millis),
     };
 
     if already_seen {

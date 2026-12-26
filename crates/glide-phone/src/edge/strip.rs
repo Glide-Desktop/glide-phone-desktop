@@ -132,7 +132,9 @@ fn run(
         let _ = ready.send(false);
         return false;
     }
-    let _ = ready.send(true);
+    if ready.send(true).is_err() {
+        return false;
+    }
     loop {
         let _ = connection.flush();
         if let Some(guard) = queue.prepare_read() {
@@ -156,10 +158,11 @@ fn run(
         if queue.dispatch_pending(&mut strip).is_err() || strip.closed {
             return true;
         }
-        while let Ok(message) = control.try_recv() {
-            match message {
-                Control::Release { along } => strip.end_capture(along),
-                Control::Stop => return false,
+        loop {
+            match control.try_recv() {
+                Ok(Control::Release { along }) => strip.end_capture(along),
+                Ok(Control::Stop) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
     }

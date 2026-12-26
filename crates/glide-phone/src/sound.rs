@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 const PLAYERS: [(&str, &[&str]); 3] = [("pw-play", &[]), ("paplay", &[]), ("canberra-gtk-play", &["-f"])];
 
@@ -49,13 +50,14 @@ impl AlarmHandle {
 }
 
 #[must_use]
-pub fn start_alarm_loop() -> AlarmHandle {
+pub fn start_alarm_loop(ended: Arc<Notify>) -> AlarmHandle {
     let active = Arc::new(AtomicBool::new(true));
     let handle = AlarmHandle { active: active.clone() };
 
     tokio::spawn(async move {
         ring(&active).await;
         active.store(false, Ordering::SeqCst);
+        ended.notify_waiters();
     });
 
     handle
