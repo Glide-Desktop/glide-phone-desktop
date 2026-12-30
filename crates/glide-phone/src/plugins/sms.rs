@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
+use crate::plugins::contacts::number_key;
 use crate::protocol::packet::NetworkPacket;
 
 pub const PACKET_TYPE_SMS_MESSAGES: &str = "kdeconnect.sms.messages";
@@ -115,6 +116,16 @@ impl Inbox {
         out.sort_by_key(|(_, m)| std::cmp::Reverse(m.date));
         out
     }
+
+    /// The newest conversation with this number alone, however either is written.
+    #[must_use]
+    pub fn thread_with(&self, number: &str) -> Option<i64> {
+        let key = number_key(number);
+        self.conversations()
+            .into_iter()
+            .find(|(_, last)| matches!(last.addresses.as_slice(), [one] if number_key(one) == key))
+            .map(|(thread, _)| thread)
+    }
 }
 
 #[must_use]
@@ -198,7 +209,7 @@ pub fn announce(device_id: &str, message: Message, now_ms: i64) {
         let sender = message
             .addresses
             .iter()
-            .map(|a| names.get(&crate::plugins::contacts::number_key(a)).cloned().unwrap_or_else(|| a.clone()))
+            .map(|a| names.get(&number_key(a)).cloned().unwrap_or_else(|| a.clone()))
             .collect::<Vec<_>>()
             .join(", ");
         let summary = crate::i18n::t(crate::i18n::Key::SmsFrom).replace("{sender}", &sender);
@@ -261,6 +272,16 @@ mod tests {
     fn sms(uid: i64, thread: i64, date: i64, kind: i64, body: &str) -> Json {
         json!({"_id": uid, "thread_id": thread, "date": date, "type": kind, "read": 0, "body": body,
                "addresses": [{"address": "+380501234567"}], "sub_id": 1, "event": 1})
+    }
+
+    #[test]
+    fn a_number_finds_its_own_conversation_but_no_group() {
+        let mut inbox = Inbox::default();
+        let mut group = sms(2, 8, 900, 1, "усім");
+        group["addresses"] = json!([{"address": "+380501234567"}, {"address": "+380000000000"}]);
+        inbox.merge(&json!({"messages": [sms(1, 7, 100, 1, "привіт"), group]}));
+        assert_eq!(inbox.thread_with("050 123-45-67"), Some(7));
+        assert_eq!(inbox.thread_with("+380 00 000 00 00"), None);
     }
 
     #[test]

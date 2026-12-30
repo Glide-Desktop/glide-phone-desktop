@@ -15,8 +15,9 @@ use crate::plugins::{
     announce, battery, clipboard, computer_files, connectivity, contacts, digitizer, mousepad, mpris, phone_volume,
     remote_media, runcommand, sftp, share, sms, systemvolume, telephony,
 };
+use crate::protocol::identity::IdentityBody;
 use crate::protocol::packet::{
-    NetworkPacket, PACKET_TYPE_BATTERY, PACKET_TYPE_CLIPBOARD, PACKET_TYPE_FINDMYPHONE_REQUEST,
+    NetworkPacket, PACKET_TYPE_BATTERY, PACKET_TYPE_CLIPBOARD, PACKET_TYPE_FINDMYPHONE_REQUEST, PACKET_TYPE_IDENTITY,
     PACKET_TYPE_NOTIFICATION, PACKET_TYPE_PAIR, PACKET_TYPE_PING, PACKET_TYPE_PRESENTER, PACKET_TYPE_SHARE_REQUEST,
 };
 use crate::protocol::pair::{PairBody, PairState};
@@ -106,6 +107,7 @@ impl PhoneManager {
                     self.notify.notify_waiters();
                 }
             }
+            PACKET_TYPE_IDENTITY => self.handle_identity(device_id, packet),
             PACKET_TYPE_BATTERY => self.handle_battery(device_id, &device_name, packet),
             PACKET_TYPE_NOTIFICATION => self.handle_notification(device_id, &device_name, packet, payload_png),
             PACKET_TYPE_FINDMYPHONE_REQUEST => {
@@ -133,6 +135,13 @@ impl PhoneManager {
         }
 
         Ok(None)
+    }
+
+    /// Only what the phone takes now; who it is was settled by the handshake.
+    fn handle_identity(&mut self, device_id: &str, packet: &NetworkPacket) {
+        if let Ok(identity) = IdentityBody::from_packet(packet) {
+            self.remember_call_features(device_id, &identity.incoming_capabilities);
+        }
     }
 
     fn handle_clipboard(&mut self, device_id: &str, packet: &NetworkPacket) {

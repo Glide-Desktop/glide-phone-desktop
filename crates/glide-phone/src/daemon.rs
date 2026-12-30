@@ -82,6 +82,33 @@ impl PhoneDaemon {
         self.manager.lock().await.mute_call(device_id)
     }
 
+    /// Asks the phone to call a number (Glide only); false if it is away or can't.
+    pub async fn dial(&self, device: &str, number: &str) -> bool {
+        self.manager.lock().await.dial(device, number)
+    }
+
+    /// Opens the window on a new message to a number; false if the phone is away or can't send it.
+    pub async fn compose_sms(&self, device: &str, number: &str) -> bool {
+        if !self.manager.lock().await.request_compose_sms(device, number) {
+            return false;
+        }
+        let opened = tokio::task::spawn_blocking(|| {
+            glide_sdk::system::spawn_detached(std::process::Command::new("glide-phone"), "glide-phone")
+        })
+        .await;
+        if let Ok(Ok(())) = opened {
+            return true;
+        }
+        tracing::warn!(?opened, "the window for a new message did not open");
+        self.manager.lock().await.compose_requested = None;
+        false
+    }
+
+    /// (device, number) of the message the window was opened for, once; empty when there is none.
+    pub async fn take_compose_sms(&self) -> (String, String) {
+        self.manager.lock().await.compose_requested.take().unwrap_or_default()
+    }
+
     /// This computer's name as the phones see it.
     pub async fn device_name(&self) -> String {
         self.manager.lock().await.config.device_name.clone()

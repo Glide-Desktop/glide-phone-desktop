@@ -103,11 +103,15 @@ async fn a_certificate_other_than_the_paired_one_is_not_admitted() {
     };
     let manager = std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::PhoneManager::new(config, ours)));
     let service = super::PhoneService { manager: manager.clone(), tcp_port: 0 };
-    let identity = service.local_identity(id.into(), "Pixel".into());
+    let mut identity = service.local_identity(id.into(), "Pixel".into());
+    assert!(identity.outgoing_capabilities.iter().any(|c| c == "glide.telephony.dial"));
+    identity.incoming_capabilities = vec!["glide.telephony.dial".into()];
     let (sender, _sent) = tokio::sync::mpsc::unbounded_channel();
     assert!(service.admit(&identity, sender.clone(), stranger.cert_der).await.is_none());
     assert!(!manager.lock().await.is_connected(id));
     assert_eq!(service.admit(&identity, sender, paired.cert_der).await, Some((true, "Pixel".into())));
+    let manager = manager.lock().await;
+    assert!(manager.can_dial(id) && !manager.can_sms(id), "what the phone's identity accepts");
 }
 
 #[test]

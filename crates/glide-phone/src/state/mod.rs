@@ -169,6 +169,12 @@ pub struct PhoneManager {
     action_receivers: HashSet<String>,
     /// Phones that share clipboard images (their identity accepts glide.clipboard.image).
     image_clipboard_peers: HashSet<String>,
+    /// Phones that call a number for this computer (their identity accepts glide.telephony.dial).
+    dial_receivers: HashSet<String>,
+    /// Phones that send text messages for this computer (their identity accepts sms.request).
+    sms_receivers: HashSet<String>,
+    /// (device, number) of a message to start; the window takes it.
+    pub compose_requested: Option<(String, String)>,
     /// Set when a phone asked to set commands up here; the window opens that section.
     pub commands_setup_requested: bool,
     pub notify: Arc<Notify>,
@@ -264,6 +270,9 @@ impl PhoneManager {
             phone_actions: HashMap::new(),
             action_receivers: HashSet::new(),
             image_clipboard_peers: HashSet::new(),
+            dial_receivers: HashSet::new(),
+            sms_receivers: HashSet::new(),
+            compose_requested: None,
             local,
             files_allowed_path,
             sms: HashMap::new(),
@@ -318,6 +327,8 @@ impl PhoneManager {
                         .map(|(_, _, started)| PAIRING_TIMEOUT.saturating_sub(started.elapsed()).as_secs()),
                     clipboard_sync: self.activity.clipboard.get(&s.id).copied(),
                     screenshot_sent: self.activity.screenshots.get(&s.id).copied(),
+                    can_dial: self.can_dial(&s.id),
+                    can_sms: self.can_sms(&s.id),
                 }
             })
             .collect();

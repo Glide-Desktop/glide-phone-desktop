@@ -157,6 +157,8 @@ impl PhoneManager {
             self.action_receivers.remove(id);
             self.image_clipboard_peers.remove(id);
             self.volume_receivers.remove(id);
+            self.dial_receivers.remove(id);
+            self.sms_receivers.remove(id);
             self.share_input.receivers.remove(id);
             self.devices.remove(id);
             tracing::info!(device_id = %id, "expired offline discovery entry");
@@ -236,6 +238,15 @@ impl PhoneManager {
     /// Remembers whether this computer may set a phone's volumes (its identity says so).
     pub fn remember_volume_receiver(&mut self, device_id: &str, accepts: bool) {
         remember(&mut self.volume_receivers, device_id, accepts);
+    }
+
+    /// Remembers what a phone does with numbers for this computer. Glide Phone repeats its
+    /// identity when a switch or a permission changes that.
+    pub fn remember_call_features(&mut self, device_id: &str, incoming: &[String]) {
+        let accepts = |kind: &str| incoming.iter().any(|c| c == kind);
+        remember(&mut self.dial_receivers, device_id, accepts(telephony::PACKET_TYPE_GLIDE_DIAL));
+        remember(&mut self.sms_receivers, device_id, accepts(sms::PACKET_TYPE_SMS_REQUEST));
+        self.notify.notify_waiters();
     }
 
     #[must_use]

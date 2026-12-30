@@ -7,7 +7,7 @@ Android app and with KDE Connect Android: notifications both ways, files and lin
 both ways, clipboard, media control both ways (MPRIS), system volume, run commands,
 the phone as touchpad / keyboard / drawing tablet, the computer controlling the phone,
 SFTP browsing of the phone, calls, SMS, contacts, battery and signal, find my device,
-plus Glide-only extras (Wake-on-LAN, charge alerts). See [docs/FEATURES.md](docs/FEATURES.md).
+plus Glide-only extras (Wake-on-LAN, charge alerts, calls started from the computer). See [docs/FEATURES.md](docs/FEATURES.md).
 
 Optional at run time: `sshfs` (phone files), `pactl` (volume), access to `/dev/uinput`
 (given to the session user by `uaccess`; the phone as mouse, keyboard and tablet).

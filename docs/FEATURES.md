@@ -27,9 +27,10 @@ column says why the other doesn't exist (in KDE Connect either).
 | Drawing tablet | ✓ the pen surface | ✓ virtual tablet | phone → computer: the touchscreen is the pen surface | `kdeconnect.digitizer(.session)` |
 | Run commands (+ live output, widget, device controls) | ✓ runs the computer's commands, shows output; **offers its own actions** (lock, screenshot, notifications, torch, vibrate / sound; Glide only) | ✓ keeps commands, runs them, streams output; **runs the phone's actions** from the window (Glide only) | both ways | `kdeconnect.runcommand*` |
 | Telephony (calls, mute, pause media) | ✓ reports calls, mutes on request | ✓ shows calls, mutes the ringer, pauses media | both ends; calls only happen on the phone | `kdeconnect.telephony*` |
+| **Calls from the computer** (Glide only) | ✓ calls the number once "Дзвонити з комп’ютера" is on (off by default, asks for `CALL_PHONE`); otherwise, and for every code with `*` or `#`, only opens the dialler, from a notification while in the background | ✓ `Dial` on D-Bus, for the Contacts app | computer → phone: the call runs on the phone | `glide.telephony.dial` |
 | Connectivity (signal per SIM) | ✓ reports | ✓ shows | phone → computer: the computer has no SIM | `kdeconnect.connectivity_report` |
 | Contacts | ✓ sends its address book | ✓ keeps it (`~/.local/share/kpeoplevcard`), names callers and SMS | phone → computer: the address book lives on the phone | `kdeconnect.contacts.*` |
-| SMS (no MMS) | ✓ serves conversations, sends | ✓ shows conversations, replies, writes new | both ends; SMS only exist on the phone | `kdeconnect.sms.*` |
+| SMS (no MMS) | ✓ serves conversations, sends | ✓ shows conversations, replies, writes new (`ComposeSms` on D-Bus opens the window on one) | both ends; SMS only exist on the phone | `kdeconnect.sms.*` |
 | Files | ✓ serves its storage over SFTP; **browses the computer's home folder and downloads from it** (Glide only) | ✓ browses the phone (`sshfs` / `sftp://`); **lets the phone browse its home folder** (Glide only, off until allowed; no hidden files, no way out of home) | both ways | `kdeconnect.sftp(.request)`, `glide.files(.request)` |
 | **Wake-on-LAN** (Glide only) | ✓ wakes a sleeping computer | ✓ tells the phone its MACs | phone → computer: phones can't be woken over the network | `glide.wol` |
 | **Screenshot sync** (Glide only) | ✓ sends new screenshots (opt-in); receives the computer's | ✓ sends new screenshots (opt-in, Pictures folder); receives the phone's | both ways | `kdeconnect.share.request` |
@@ -46,7 +47,7 @@ A paired phone is trusted with input by design, but not with the rest of the com
 album art is served only when it is the player's own `mpris:artUrl`; an SFTP login is used only
 right after our own request, only from the phone's address, and never opens a path outside the
 mount; contacts, SMS threads, media players, run commands, typed text and input events are all
-bounded; the payload port waits for the pinned receiver instead of the first connection; nothing
+bounded; only digits and number punctuation go out as a number to call or write to; the payload port waits for the pinned receiver instead of the first connection; nothing
 but pairing (not even the battery) reaches an unpaired device.
 
 ## Hardening (phone)
@@ -55,7 +56,10 @@ Nothing from the network is parsed deeper than 64 brackets (Android's org.json w
 stack and kill the app); SFTP serves only the storage volumes, never the app's own data (host key,
 trusted devices, preferences); the computer can act only on notifications it was sent, from apps
 still allowed; received files open only on the user's tap (Android 10+); MACs, device types,
-media players, album art, downloads and dials before pairing are all bounded.
+media players, album art, downloads and dials before pairing are all bounded. A number to call is
+checked again here, one request in 3 seconds is taken, and a USSD or service code is never called.
+The phone repeats its identity on a trusted link when a switch or a permission changes whether it
+calls or texts for the computer (`can_dial` and `can_sms` in `ListDevicesJson`).
 
 ## Verified
 

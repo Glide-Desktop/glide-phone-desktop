@@ -12,6 +12,45 @@ fn sender(panels: &Panels, message: &sms::Message) -> String {
     message.addresses.first().and_then(|a| panels.names.get(&contacts::number_key(a)).cloned()).unwrap_or(number)
 }
 
+fn writing<'a>(panels: &'a Panels, hint: &'a str, shell: &'a Shell<Message>) -> Element<'a, Message> {
+    let paint = shell.paint();
+    row![
+        widget::text_field(paint, hint, &panels.sms_draft, |v| Message::Panel(PanelMessage::SmsDraft(v))),
+        widget::compact_button(
+            paint,
+            shell.t("Надіслати", "Send"),
+            Tone::Tonal,
+            (!panels.sms_draft.trim().is_empty()).then_some(Message::Panel(PanelMessage::SendSms))
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn all_conversations(shell: &Shell<Message>) -> Element<'_, Message> {
+    widget::compact_button(
+        shell.paint(),
+        shell.t("До розмов", "All conversations"),
+        Tone::Neutral,
+        Some(Message::Panel(PanelMessage::CloseThread)),
+    )
+}
+
+/// A message to a number there is no conversation with yet.
+fn new_message<'a>(panels: &'a Panels, number: &'a str, shell: &'a Shell<Message>) -> Element<'a, Message> {
+    let to = match panels.names.get(&contacts::number_key(number)) {
+        Some(name) => format!("{name} · {number}"),
+        None => number.to_string(),
+    };
+    widget::Group::new(shell.paint())
+        .title(shell.t("Нове повідомлення", "New message"))
+        .suffix(all_conversations(shell))
+        .push(padded(text(to, TextStyle::BODY)))
+        .push(padded(writing(panels, shell.t("Повідомлення", "Message"), shell)))
+        .into()
+}
+
 fn no_messages<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
     let paint = shell.paint();
     if panels.device.is_some() {
@@ -56,36 +95,21 @@ fn thread_view<'a>(
         let space = Space::new().width(Fill);
         bubbles = bubbles.push(if incoming { row![bubble, space] } else { row![space, bubble] });
     }
-    let reply = row![
-        widget::text_field(paint, shell.t("Відповідь", "Reply"), &panels.sms_draft, |v| {
-            Message::Panel(PanelMessage::SmsDraft(v))
-        }),
-        widget::compact_button(
-            paint,
-            shell.t("Надіслати", "Send"),
-            Tone::Tonal,
-            (!panels.sms_draft.trim().is_empty()).then_some(Message::Panel(PanelMessage::SendSms))
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
     group
         .title(title)
-        .suffix(widget::compact_button(
-            paint,
-            shell.t("До розмов", "All conversations"),
-            Tone::Neutral,
-            Some(Message::Panel(PanelMessage::CloseThread)),
-        ))
+        .suffix(all_conversations(shell))
         .push(padded(bubbles))
-        .push(padded(reply))
+        .push(padded(writing(panels, shell.t("Відповідь", "Reply"), shell)))
         .into()
 }
 
-/// The phone's text messages: conversations, or one thread with a reply box.
+/// The phone's text messages: conversations, one thread with a reply box, or a new message.
 #[must_use]
 pub fn messages_group<'a>(panels: &'a Panels, shell: &'a Shell<Message>) -> Element<'a, Message> {
     let paint = shell.paint();
+    if let (Some(_), Some(number)) = (&panels.device, &panels.compose_to) {
+        return new_message(panels, number, shell);
+    }
     let Some(inbox) = panels.inbox().filter(|inbox| !inbox.threads.is_empty()) else {
         return widget::Group::new(paint).push(no_messages(panels, shell)).into();
     };

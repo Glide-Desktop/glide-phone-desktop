@@ -14,6 +14,8 @@ use crate::state::PacketSender;
 
 pub const PACKET_TYPE_TELEPHONY: &str = "kdeconnect.telephony";
 pub const PACKET_TYPE_TELEPHONY_REQUEST_MUTE: &str = "kdeconnect.telephony.request_mute";
+/// Glide only: asks the phone to call a number.
+pub const PACKET_TYPE_GLIDE_DIAL: &str = "glide.telephony.dial";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Call {
@@ -47,6 +49,19 @@ pub fn parse(body: &Json) -> Option<Call> {
 #[must_use]
 pub fn mute_packet() -> NetworkPacket {
     NetworkPacket::new(PACKET_TYPE_TELEPHONY_REQUEST_MUTE, json!({}))
+}
+
+/// Whether the phone may be asked to call or text this (Glide Phone checks calls by the same rule).
+#[must_use]
+pub fn is_number(number: &str) -> bool {
+    number.len() <= 64
+        && number.bytes().any(|c| c.is_ascii_digit())
+        && number.bytes().all(|c| c.is_ascii_digit() || b" +().-*#,".contains(&c))
+}
+
+#[must_use]
+pub fn dial_packet(number: &str) -> NetworkPacket {
+    NetworkPacket::new(PACKET_TYPE_GLIDE_DIAL, json!({ "number": number }))
 }
 
 #[derive(Default)]
@@ -224,6 +239,19 @@ mod tests {
         );
         assert_eq!(parse(&json!({"event": "ringing", "isCancel": true})), Some(Call::Ended));
         assert_eq!(parse(&json!({"event": "sms"})), None);
+    }
+
+    #[test]
+    fn only_what_reads_as_a_number_may_be_called_or_texted() {
+        for number in ["+380 00 123 45 67", "(044) 000-00-00", "044.000.00.00,,12", "*100#", "112"] {
+            assert!(is_number(number), "{number}");
+        }
+        let long = "0".repeat(65);
+        for other in ["", " ", "+", "*#", "tel:112", "112;ext=1", "112\n", "112\u{a0}", "١١٢", "+380x", "Марта", &long]
+        {
+            assert!(!is_number(other), "{other:?}");
+        }
+        assert!(is_number(&long[1..]));
     }
 
     #[test]

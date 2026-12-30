@@ -54,6 +54,8 @@ pub struct Panels {
     /// Phones whose conversations were already asked for in this window.
     sms_asked: HashSet<String>,
     pub open_thread: Option<i64>,
+    /// The number a new message goes to, while there is no conversation with it.
+    pub compose_to: Option<String>,
     pub sms_draft: String,
     pub draft_name: String,
     pub draft_command: String,
@@ -178,14 +180,8 @@ impl Panels {
                 remove_command(&key);
                 return Task::done(Message::Refresh);
             }
-            PanelMessage::OpenThread(thread) => {
-                self.open_thread = Some(thread);
-                if let Some(device) = &self.device {
-                    let _ =
-                        ask(|p| p.request_sms_thread(device, thread), |m| m.request_sms_thread(device, thread).is_ok());
-                }
-            }
-            PanelMessage::CloseThread => self.open_thread = None,
+            PanelMessage::OpenThread(thread) => self.show_thread(thread),
+            PanelMessage::CloseThread => self.close_thread(),
             PanelMessage::SmsDraft(text) => self.sms_draft = text,
             PanelMessage::SendSms => self.send_sms(),
             PanelMessage::PhoneVolume(device, name, value) => self.set_phone_volume(&device, &name, value),
@@ -209,6 +205,31 @@ impl Panels {
             }
         }
         Task::none()
+    }
+
+    fn show_thread(&mut self, thread: i64) {
+        self.compose_to = None;
+        self.open_thread = Some(thread);
+        if let Some(device) = &self.device {
+            let _ = ask(|p| p.request_sms_thread(device, thread), |m| m.request_sms_thread(device, thread).is_ok());
+        }
+    }
+
+    pub fn close_thread(&mut self) {
+        self.open_thread = None;
+        self.compose_to = None;
+    }
+
+    /// Starts a message to a number, in their conversation if there is one.
+    pub fn compose(&mut self, number: String) {
+        // What was being written goes to someone else.
+        self.sms_draft.clear();
+        if let Some(thread) = self.inbox().and_then(|inbox| inbox.thread_with(&number)) {
+            self.show_thread(thread);
+        } else {
+            self.open_thread = None;
+            self.compose_to = Some(number);
+        }
     }
 
     fn pad_pressed(&mut self) {
@@ -368,18 +389,25 @@ impl Panels {
     }
 
     fn send_sms(&mut self) {
-        let text = std::mem::take(&mut self.sms_draft);
-        let (Some(device), Some(thread)) = (self.device.clone(), self.open_thread) else { return };
-        let Some(addresses) =
-            self.inbox().and_then(|i| i.threads.get(&thread)).and_then(|t| t.last()).map(|m| m.addresses.clone())
-        else {
-            return;
-        };
-        if text.trim().is_empty() {
+        let (Some(device), Some(addresses)) = (self.device.clone(), self.recipients()) else { return };
+        let text = self.sms_draft.trim();
+        if text.is_empty() {
             return;
         }
-        let _ =
-            ask(|p| p.send_sms(&device, addresses.clone(), &text), |m| m.send_sms(&device, &addresses, &text).is_ok());
+        let sent =
+            ask(|p| p.send_sms(&device, addresses.clone(), text), |m| m.send_sms(&device, &addresses, text).is_ok());
+        if sent == Some(true) {
+            self.sms_draft.clear();
+            self.compose_to = None;
+        }
+    }
+
+    /// Who the message being written goes to.
+    fn recipients(&self) -> Option<Vec<String>> {
+        if let Some(number) = &self.compose_to {
+            return Some(vec![number.clone()]);
+        }
+        Some(self.inbox()?.threads.get(&self.open_thread?)?.last()?.addresses.clone())
     }
 
     /// Sends a mousepad request to the first reachable phone.

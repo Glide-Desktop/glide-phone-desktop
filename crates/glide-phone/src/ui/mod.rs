@@ -26,6 +26,7 @@ use crate::protocol::identity::DeviceType;
 use crate::protocol::pair::PairState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "the fields of a device in ListDevicesJson")]
 pub struct PhoneCardData {
     pub id: String,
     pub name: String,
@@ -68,6 +69,12 @@ pub struct PhoneCardData {
     /// When the last screenshot went to the phone (seconds since the epoch).
     #[serde(default)]
     pub screenshot_sent: Option<u64>,
+    /// The phone is connected and calls a number when asked.
+    #[serde(default)]
+    pub can_dial: bool,
+    /// The phone is connected and sends text messages when asked.
+    #[serde(default)]
+    pub can_sms: bool,
 }
 
 pub struct PhoneApp {
@@ -115,7 +122,7 @@ pub enum Message {
     FilesChosen(String, Vec<PathBuf>),
     Panel(panels::PanelMessage),
     Refresh,
-    Loaded(Option<Option<State>>),
+    Loaded(Box<Option<Option<State>>>),
 }
 
 /// Everything the window shows, read from the daemon whenever it changed.
@@ -125,6 +132,8 @@ pub struct State {
     pub ringing: bool,
     pub commands: Vec<panels::CommandRow>,
     pub setup_requested: bool,
+    /// (device, number) of a message to start.
+    pub compose: Option<(String, String)>,
     pub phone_media: panels::PhoneMedia,
     pub phone_volumes: panels::PhoneVolumes,
     pub phone_actions: panels::PhoneActions,
@@ -145,7 +154,7 @@ impl PhoneApp {
             return Task::none();
         }
         let (searching, known_sms) = (self.shown_page() == Page::Pairing, self.sms_version);
-        Task::perform(off_thread(move || snapshot(searching, known_sms)), Message::Loaded)
+        Task::perform(off_thread(move || snapshot(searching, known_sms)), |state| Message::Loaded(Box::new(state)))
     }
 
     /// The phone the pages are about: the one picked in the sidebar, else the first paired one.
@@ -160,12 +169,22 @@ impl PhoneApp {
 
     fn select(&mut self, id: String) {
         if self.selected.as_ref() != Some(&id) {
-            self.panels.open_thread = None;
+            self.panels.close_thread();
         }
         self.selected = Some(id);
         self.panels.device = self.current().filter(|d| d.connected).map(|d| d.id.clone());
         if self.page == Page::Pairing {
             self.page = Page::Overview;
+        }
+    }
+
+    fn compose_sms(&mut self, device: String, number: String, shell: &mut Shell<Message>) {
+        self.select(device.clone());
+        if self.panels.device == Some(device) {
+            self.page = Page::Messages;
+            self.panels.compose(number);
+        } else {
+            shell.toast(shell.t("Телефон недоступний", "The phone is not reachable"));
         }
     }
 
@@ -237,6 +256,9 @@ impl PhoneApp {
             self.panels.device = self.current().filter(|d| d.connected).map(|d| d.id.clone());
             self.panels.keyboard_off =
                 self.devices.iter().filter(|d| d.connected).map(|d| (d.id.clone(), d.keyboard_off)).collect();
+            if let Some((device, number)) = state.compose {
+                self.compose_sms(device, number, shell);
+            }
             self.panels.refreshed();
             if state.setup_requested {
                 shell.toast(shell.t("Телефон просить налаштувати команди", "The phone asks to set up commands"));

@@ -108,7 +108,7 @@ const INCOMING_CAPABILITIES: [&str; 29] = [
     "kdeconnect.runcommand",
 ];
 
-const OUTGOING_CAPABILITIES: [&str; 31] = [
+const OUTGOING_CAPABILITIES: [&str; 32] = [
     "kdeconnect.runcommand",
     "kdeconnect.runcommand.output",
     "kdeconnect.mpris",
@@ -116,6 +116,7 @@ const OUTGOING_CAPABILITIES: [&str; 31] = [
     "kdeconnect.systemvolume",
     "kdeconnect.notification",
     "kdeconnect.telephony.request_mute",
+    crate::plugins::telephony::PACKET_TYPE_GLIDE_DIAL,
     "kdeconnect.sftp.request",
     "kdeconnect.mousepad.echo",
     "kdeconnect.contacts.request_all_uids_timestamps",

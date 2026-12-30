@@ -51,6 +51,9 @@ daemon_methods! {
     fn reject_pair(&self, device_id: &str) -> bool;
     fn dismiss_notification(&self, device_id: &str, notif_id: &str) -> bool;
     fn mute_call(&self, device_id: &str) -> bool;
+    fn dial(&self, device: &str, number: &str) -> bool;
+    fn compose_sms(&self, device: &str, number: &str) -> bool;
+    fn take_compose_sms(&self) -> (String, String);
     fn device_name(&self) -> String;
     fn reply_notification(&self, device_id: &str, notification_id: &str, text: &str) -> bool;
     fn set_clipboard(&self, device_id: &str, content: &str) -> bool;

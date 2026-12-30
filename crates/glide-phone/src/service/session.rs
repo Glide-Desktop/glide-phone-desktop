@@ -96,6 +96,7 @@ impl PhoneService {
         let shares_images =
             identity.incoming_capabilities.iter().any(|c| c == crate::plugins::clipboard::PACKET_TYPE_CLIPBOARD_IMAGE);
         mgr.remember_image_clipboard_peer(&identity.device_id, shares_images);
+        mgr.remember_call_features(&identity.device_id, &identity.incoming_capabilities);
         mgr.send_pending_pair_request(&identity.device_id);
         let device = mgr.devices.get(&identity.device_id)?;
         Some((device.pair_state == PairState::Paired, device.name.clone()))

@@ -102,6 +102,37 @@ impl PhoneManager {
         true
     }
 
+    #[must_use]
+    pub fn can_dial(&self, device_id: &str) -> bool {
+        self.reachable(device_id).is_ok() && self.dial_receivers.contains(device_id)
+    }
+
+    #[must_use]
+    pub fn can_sms(&self, device_id: &str) -> bool {
+        self.reachable(device_id).is_ok() && self.sms_receivers.contains(device_id)
+    }
+
+    /// Asks the phone to call a number; false if it can't or this is no number.
+    #[must_use]
+    pub fn dial(&self, device_id: &str, number: &str) -> bool {
+        let asked = self.can_dial(device_id) && telephony::is_number(number);
+        if asked {
+            self.send_to_device(device_id, telephony::dial_packet(number));
+        }
+        asked
+    }
+
+    /// Leaves a new message to a number for the window to start; false if the phone can't send it.
+    #[must_use]
+    pub fn request_compose_sms(&mut self, device_id: &str, number: &str) -> bool {
+        let asked = self.can_sms(device_id) && telephony::is_number(number);
+        if asked {
+            self.compose_requested = Some((device_id.to_string(), number.to_string()));
+            self.notify.notify_waiters();
+        }
+        asked
+    }
+
     /// Asks the phone for its files (they open once it answers).
     pub fn browse_phone(&mut self, device_id: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.reachable(device_id)?;

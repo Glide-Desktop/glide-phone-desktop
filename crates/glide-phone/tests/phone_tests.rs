@@ -2325,3 +2325,75 @@ fn the_window_sees_calls_clipboard_syncs_and_last_seen() {
     assert!(card(&manager).last_seen.is_some(), "a paired phone that goes away is remembered as last seen");
     assert!(!manager.mute_call("pinned"), "nothing goes to a phone that is away");
 }
+
+/// The Contacts app calls and writes from the phone: only one that is here and says it can, and
+/// only to numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_calls_and_writes_to_numbers_for_other_apps() {
+    use glide_phone::client::PhoneDaemonProxyBlocking;
+    use glide_phone::config::PairedDevice;
+    use glide_phone::daemon::start_dbus_service_on;
+    const NUMBER: &str = "+380 00 123 45 67";
+    let Some(bus) = glide_app::test_bus::private_bus() else { return };
+    let cert = IdentityCert::generate("local_1234567890123456789012345678").expect("cert");
+    let paired = PairedDevice { id: "pinned".into(), name: "Pixel".into(), fingerprint: "AA".into(), last_seen: None };
+    let manager =
+        std::sync::Arc::new(tokio::sync::Mutex::new(PhoneManager::new(local_config(&cert, vec![paired]), cert)));
+    let builder = zbus::connection::Builder::address(bus.address.as_str());
+    let _daemon = start_dbus_service_on(builder, manager.clone()).await.expect("daemon");
+    let address = bus.address.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        PhoneDaemonProxyBlocking::on(glide_bus::connection::Builder::address(address.as_str()).unwrap()).unwrap()
+    })
+    .await
+    .unwrap();
+    let ask = async |device: &'static str, number: &'static str| {
+        let client = client.clone();
+        tokio::task::spawn_blocking(move || {
+            let cards: serde_json::Value = serde_json::from_str(&client.list_devices_json().unwrap()).unwrap();
+            let shown = |key: &str| cards[0][key].as_bool().unwrap();
+            // A `true` from `compose_sms` would start the real window.
+            let writes = shown("can_sms") && glide_phone::plugins::telephony::is_number(number);
+            assert!(writes || !client.compose_sms(device, number).unwrap());
+            (shown("can_dial"), shown("can_sms"), client.dial(device, number).unwrap())
+        })
+        .await
+        .unwrap()
+    };
+    let identity = |incoming: &[&str]| {
+        let body = json!({"deviceId": "pinned", "protocolVersion": 8, "incomingCapabilities": incoming});
+        NetworkPacket::new("kdeconnect.identity", body)
+    };
+    let both = ["glide.telephony.dial", "kdeconnect.sms.request"].map(str::to_string);
+    manager.lock().await.remember_call_features("pinned", &both);
+    assert_eq!(ask("pinned", NUMBER).await, (false, false, false), "the phone is away");
+
+    let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let weak = sender.downgrade();
+    manager.lock().await.register_connection("pinned".to_string(), sender, Some("AA".to_string()));
+    let mut dialled = || {
+        std::iter::from_fn(|| sent.try_recv().ok()).find(|p| p.packet_type == "glide.telephony.dial").map(|p| p.body)
+    };
+    assert_eq!(ask("pinned", NUMBER).await, (true, true, true));
+    assert_eq!(dialled(), Some(json!({ "number": NUMBER })));
+    assert!(!ask("pinned", "tel:112").await.2);
+    assert!(!ask("stranger", "112").await.2);
+    assert_eq!(dialled(), None);
+
+    assert!(!manager.lock().await.request_compose_sms("pinned", "Marta"));
+    assert!(manager.lock().await.request_compose_sms("pinned", NUMBER));
+    let window = client.clone();
+    let (first, second) =
+        tokio::task::spawn_blocking(move || (window.take_compose_sms().unwrap(), window.take_compose_sms().unwrap()))
+            .await
+            .unwrap();
+    assert_eq!(first, ("pinned".to_string(), NUMBER.to_string()));
+    assert_eq!(second, Default::default(), "the window starts it once");
+
+    manager.lock().await.handle_packet("pinned", &identity(&["kdeconnect.sms.request"])).unwrap();
+    assert_eq!(ask("pinned", NUMBER).await, (false, true, false), "calls were switched off on the phone");
+    manager.lock().await.handle_packet("pinned", &identity(&["glide.telephony.dial"])).unwrap();
+    assert_eq!(ask("pinned", NUMBER).await, (true, false, true), "and texting instead");
+    manager.lock().await.unregister_connection("pinned", &weak);
+    assert_eq!(ask("pinned", NUMBER).await, (false, false, false));
+}
